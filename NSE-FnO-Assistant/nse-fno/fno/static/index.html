@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NSE F&amp;O</title>
+<style>
+  html, body { margin: 0; background: #f1f7ef; color: #17251b; font-family: "Segoe UI", Inter, -apple-system, BlinkMacSystemFont, Roboto, sans-serif; font-size: 14px; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  .shell-top { min-height: 72px; display: flex; align-items: center; gap: 16px; padding: 6px 20px; background: #0b0310; border-bottom: 3px solid #60356b; color: #fff; font-weight: 700; letter-spacing: -.01em; }
+  .shell-top img { display: block; width: 152px; height: auto; border-radius: 4px; }
+  .shell-label { display: flex; flex-direction: column; gap: 2px; }
+  .shell-top small { color: #d7bd77; font-weight: 500; font-size: 12.5px; }
+  .shell-ver { margin-left: auto; flex: none; white-space: nowrap; padding: 4px 11px; border: 1px solid #d7bd77; border-radius: 999px; color: #d7bd77; font-size: 12.5px; font-weight: 600; letter-spacing: 0.2px; }
+  @media (max-width: 520px) { .shell-ver { font-size: 11px; padding: 3px 8px; } .shell-top { min-height: 60px; gap: 10px; padding: 6px 12px; } .shell-top img { width: 112px; } .shell-top small { font-size: 11px; } }
+</style>
+</head>
+<body>
+<header class="shell-top"><img src="/laxmi-logo-dark.png" alt="Laxmi Edge with AI" /><div class="shell-label"><strong>NSE F&amp;O</strong><small>Technical + Greeks trade suggestions, backtest and evaluation</small></div><span class="shell-ver" id="shellVersion" title="App version and release date">__APP_VERSION__</span></header>
+<div id="fno-root"></div>
+<script src="/fno.js"></script>
+</body>
+</html>
