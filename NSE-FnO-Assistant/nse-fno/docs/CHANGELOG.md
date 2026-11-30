@@ -3,6 +3,35 @@
 The version and its date are shown in the app header and returned by `/api/fno/status`. They live in `fno/version.py`; change both on every
 change with `python tools/bump_version.py patch|minor|major`.
 
+## 0.4.0 · 29 Nov 2026
+- NEW: **Export the stored bhavcopy** (Settings, Export stored data). Three formats:
+  - *Backup (.zip)*: the stored day files plus a manifest with the size and SHA-256 of every file. **Restore it with the existing Import file button**: a zip with that
+    manifest is recognised, every file is verified (checksum, columns, date, safe names) and nothing is written unless all pass.
+  - *Contract rows (.csv)*: the stored contracts as one CSV (limited to 20 days unless you name stocks, and to 2,000,000 rows).
+  - *Stock summary (.csv)*: one row per stock per day (spot, ATM IV, call/put OI, volumes, futures); small enough for a year.
+  The export is checked first (`/api/fno/bhavcopy/export/plan`) and built in a temporary file, so a refusal is explained before any download starts. Both the standalone
+  server and the hosted router serve it; the temporary file is always deleted.
+- FIXED (hosted router): every upload to `/api/fno/bhavcopy/import` answered 422, because FastAPI could not resolve `request: Request` under postponed annotations.
+  Importing, and therefore restoring a backup, now works in the hosted dashboard too. The live-scan routes now have router tests as well.
+- Why it matters on Render: without a persistent disk the stored days are wiped at every deploy or restart; take a backup first and restore it afterwards.
+
+## 0.3.9 · 28 Nov 2026
+- Faster, lighter live scan. New **Scan** choice: *Top most-traded* (default, 30 stocks by option contracts traded in the last bhavcopy) or *Whole market*.
+  The top-30 scan needs about 120 Breeze calls (around 2 minutes) instead of about 280.
+- **Websocket prices** (`fno/breeze_feed.py`): stage A reads prices from the Breeze live feed in market hours instead of one REST call per stock, falls back to
+  REST for stocks without a tick, checks the two highest-turnover prices against real REST quotes and discards the feed if they disagree by more than 2%.
+  Written from the SDK source and tested with a fake SDK; not yet run against Breeze's live service.
+- Completed daily candles are fetched once per stock per day and reused (the repeat scan, refresh and single-stock view save that call).
+- A refresh prices the named stocks by websocket and reuses those prices instead of one REST quote each.
+- Option calls are deliberately not run in parallel: the limit is calls per minute, and bursts are what Breeze answers with empty pages.
+
+## 0.3.8 · 28 Nov 2026
+- Whole-market scan has a time limit (default 900 s, `max_seconds` in the request overrides it; pricing may use 60% of it). When Breeze throttles hard the
+  pace slows itself down, which in a simulation stretched a 190-stock scan to 13 minutes; the scan now stops gracefully at the limit, ranks the stocks it
+  did not price on their stored price, and lists what it did not evaluate.
+- Verified in simulation (a gateway that rejects bursts with an empty body): the previous version priced 9 of 190 stocks and failed 181; this one prices all
+  190 in about 2.5 minutes, and still completes on gateways that allow only one request per 1.5 s or 3.5 s (5 and 13 minutes).
+
 ## 0.3.7 · 27 Nov 2026
 - FIXED the cause behind "quote for BEL (Breeze code BHAELE) request failed (Exception: Error in get_quotes(): Expecting value: line 1 column 1 (char 0))".
   Read from the Breeze SDK source: get_quotes() never checks the HTTP status and calls .json() on the reply, so an empty or HTML answer (a 429, a gateway

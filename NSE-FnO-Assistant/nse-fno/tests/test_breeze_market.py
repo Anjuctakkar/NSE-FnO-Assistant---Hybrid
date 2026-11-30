@@ -495,3 +495,122 @@ def test_the_symbol_lookup_is_local_in_the_sdk_so_only_the_quote_counts_against_
         c.limiter = RateLimiter(10 ** 6, 10 ** 6, sleep=lambda s: None)
         c.get_stock_quote("TCS")
     assert c.limiter.used_today == 1                                                  # one quote; the symbol lookup was not counted
+
+
+# ---------------------------------------------------------------- websocket feed (fake SDK shaped like breeze-connect's)
+class WsSdk:
+    """get_stock_token_value returns a tuple, or the EXCEPTION OBJECT on failure (it does not raise); subscribe_feeds returns a dict or an
+    'Exception ...' string; ticks reach the on_ticks callback as dicts, exactly as parse_data builds them for NSE cash."""
+    connect_error = None
+    TOKENS = {"AAA": "4.1!1001", "BBB": "4.1!1002"}
+    instances = []
+
+    def __init__(self, api_key):
+        self.on_ticks = None
+        self.joined, self.disconnected = [], False
+        self.sio_rate_refresh_handler = None
+        WsSdk.instances.append(self)
+
+    def generate_session(self, api_secret, session_token):
+        pass
+
+    def get_names(self, exchange_code, stock_code):
+        return {"isec_stock_code": stock_code} if stock_code in ("AAA", "BBB", "NOTOKEN", "BADSUB") else {}
+
+    def ws_connect(self):
+        if WsSdk.connect_error:
+            raise Exception(WsSdk.connect_error)
+        self.sio_rate_refresh_handler = SimpleNamespace(sio=SimpleNamespace(connected=True))
+
+    def get_stock_token_value(self, exchange_code="", stock_code="", product_type="", expiry_date="", strike_price="", right="",
+                              get_exchange_quotes=True, get_market_depth=True):
+        assert exchange_code == "NSE" and product_type == "cash" and get_exchange_quotes and not get_market_depth
+        return (self.TOKENS[stock_code], False) if stock_code in self.TOKENS else Exception("Stock not found")
+
+    def subscribe_feeds(self, stock_token="", **kw):
+        if stock_token == "4.1!9999":
+            return "Exception while subscribing to feeds socket closed"
+        self.joined.append(stock_token)
+        return {"message": f"Stock {stock_token} subscribed successfully"}
+
+    def ws_disconnect(self):
+        self.disconnected = True
+
+    def tick(self, token, last, **extra):
+        data = {"symbol": token, "open": last * 0.99, "last": last, "high": last * 1.01, "low": last * 0.98, "change": 0.5, "bPrice": last - 0.05,
+                "bQty": 10, "sPrice": last + 0.05, "sQty": 10, "ltq": 5, "avgPrice": last, "quotes": "Quotes Data", "ttq": 1000, "ttv": 2.5e6,
+                "ltt": "Fri Nov 27 11:00:01 2026"}
+        data.update(extra)
+        self.on_ticks(data)
+
+
+def _feed():
+    WsSdk.connect_error = None
+    WsSdk.instances = []
+    with patch.dict(sys.modules, {"breeze_connect": SimpleNamespace(BreezeConnect=WsSdk)}):
+        c = _client(WsSdk)
+        return c, c.feed()
+
+
+def test_feed_subscribes_known_stocks_and_lists_the_ones_it_cannot():
+    with patch.dict(sys.modules, {"breeze_connect": SimpleNamespace(BreezeConnect=WsSdk)}):
+        WsSdk.connect_error, WsSdk.instances = None, []
+        feed = _client(WsSdk).feed()
+        info = feed.start(["AAA", "BBB", "NOTOKEN", "UNKNOWN"])
+        sdk = WsSdk.instances[0]
+    assert info["subscribed"] == 2 and sdk.joined == ["4.1!1001", "4.1!1002"] and sdk.on_ticks == feed._on_tick
+    assert "no feed token" in info["skipped"]["NOTOKEN"] and "Stock not found" in info["skipped"]["NOTOKEN"] and "could not map" in info["skipped"]["UNKNOWN"]
+
+
+def test_feed_turns_sdk_ticks_into_quotes_and_ignores_everything_else():
+    with patch.dict(sys.modules, {"breeze_connect": SimpleNamespace(BreezeConnect=WsSdk)}):
+        WsSdk.connect_error, WsSdk.instances = None, []
+        feed = _client(WsSdk).feed()
+        feed.start(["AAA", "BBB"])
+        sdk = WsSdk.instances[0]
+        sdk.tick("4.1!1001", 2400.5)
+        sdk.tick("4.1!1002", 0)                                              # a zero last price is not a price
+        sdk.tick("4.1!1002", 99, quotes="Market Depth")                      # depth, not quotes
+        sdk.tick("4.1!7777", 50)                                             # a token we did not subscribe
+        sdk.on_ticks({"stockCode": "x"}); sdk.on_ticks(None); sdk.on_ticks(["junk"])
+        sdk.tick("4.1!1001", 2401.0, open=0, high=0, low=0)                  # before the first trade the day's range is zeros: fall back to the price
+    q = feed.prices(["AAA", "BBB"])
+    assert set(q) == {"AAA"} and q["AAA"]["ltp"] == 2401.0 and q["AAA"]["open"] == q["AAA"]["high"] == q["AAA"]["low"] == 2401.0
+    assert q["AAA"]["ttv"] == 2.5e6 and q["AAA"]["source"] == "websocket" and feed.tick_count == 2
+
+
+def test_feed_wait_returns_when_enough_have_ticked_or_at_the_timeout():
+    now = [0.0]
+
+    def sleep(s):
+        now[0] += s
+
+    with patch.dict(sys.modules, {"breeze_connect": SimpleNamespace(BreezeConnect=WsSdk)}):
+        WsSdk.connect_error, WsSdk.instances = None, []
+        from fno.breeze_feed import BreezeFeed
+        feed = BreezeFeed(_client(WsSdk), clock=lambda: now[0], sleep=sleep)
+        feed.start(["AAA", "BBB"])
+        sdk = WsSdk.instances[0]
+        assert feed.wait(["AAA", "BBB"], timeout=3.0) == 0 and now[0] >= 3.0                  # nothing ticks: wait the full timeout
+        sdk.tick("4.1!1001", 10.0)
+        sdk.tick("4.1!1002", 20.0)
+        before = now[0]
+        assert feed.wait(["AAA", "BBB"], timeout=3.0) == 2 and now[0] == before              # everything ticked: no waiting
+        assert feed.wait(["NOT_SUBSCRIBED"], timeout=3.0) == 0
+
+
+def test_feed_connection_failure_is_a_market_data_error_with_the_reason_and_stop_always_disconnects():
+    with patch.dict(sys.modules, {"breeze_connect": SimpleNamespace(BreezeConnect=WsSdk)}):
+        WsSdk.instances = []
+        WsSdk.connect_error = f"Live feed socket closed, token {TOKEN}"
+        feed = _client(WsSdk).feed()
+        try:
+            feed.start(["AAA"])
+        except MarketDataError as exc:
+            assert "could not connect" in str(exc) and "socket closed" in str(exc) and TOKEN not in str(exc)
+        else:
+            raise AssertionError("expected a failure")
+        WsSdk.connect_error = None
+        feed.stop()
+        assert WsSdk.instances[0].disconnected is True
+        feed.stop()                                                                          # stopping twice is harmless

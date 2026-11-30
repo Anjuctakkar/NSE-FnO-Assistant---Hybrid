@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -67,6 +69,31 @@ def make_handler(ctx: service.Context, heavy: threading.Semaphore):
                 raise service.ServiceError(f"Request too large (limit {limit // (1024 * 1024)} MB).")
             return self.rfile.read(n)
 
+        def _download(self, req: dict[str, str]) -> None:
+            """Build an export in a temporary file (errors are reported cleanly, before any bytes are sent), then stream it as a download."""
+            try:
+                with heavy:                                   # reading and zipping a year of days is real work: a few at a time
+                    f = service.export_bhavcopy(ctx, req)
+            except service.ServiceError as e:
+                return self._json(400, {"detail": str(e)})
+            except Exception:                                 # noqa: BLE001
+                log.exception("export failed: %s", self.path)
+                return self._json(500, {"detail": "Something went wrong. The details are in the server window."})
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", f.content_type)
+                self.send_header("Content-Length", str(f.size))
+                self.send_header("Content-Disposition", 'attachment; filename="%s"' % re.sub(r"[^A-Za-z0-9._-]", "_", f.filename))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                with open(f.path, "rb") as fp:
+                    shutil.copyfileobj(fp, self.wfile, 256 * 1024)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                                          # the browser cancelled the download
+            finally:
+                f.cleanup()
+
         def _run(self, fn, *args) -> None:
             try:
                 self._json(200, fn(*args))
@@ -95,6 +122,10 @@ def make_handler(ctx: service.Context, heavy: threading.Semaphore):
                 self._run(service.status, ctx)
             elif u.path == "/api/fno/live/quote":
                 self._run(service.live_quote, ctx, {"symbol": parse_qs(u.query).get("symbol", [""])[0]})
+            elif u.path == "/api/fno/bhavcopy/export/plan":
+                self._run(service.export_plan, ctx, {k: v[0] for k, v in parse_qs(u.query).items()})
+            elif u.path == "/api/fno/bhavcopy/export":
+                self._download({k: v[0] for k, v in parse_qs(u.query).items()})
             elif u.path == "/api/fno/live-scan/status":
                 self._run(service.live_scan_status, ctx, {"id": parse_qs(u.query).get("id", [""])[0]})
             elif u.path == "/api/fno/symbols":

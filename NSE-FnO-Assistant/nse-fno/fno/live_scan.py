@@ -59,6 +59,7 @@ class LiveScanConfig:
     reserve_calls: int = 300       # ... nor dips into the last N of the day's allowance, kept for single-stock use
     history_days: int = 420        # calendar days of daily candles requested
     min_bars: int = 60
+    max_seconds: float = 900.0     # a scan never runs longer than this: when Breeze throttles hard the pace slows and a scan could take far longer
 
 
 @dataclass
@@ -171,6 +172,7 @@ def summarise_failures(failed: dict[str, str], examples: int = 4) -> list[dict[s
 
 
 _sleep = time.sleep                  # replaced in tests
+_clock = time.time                   # replaced in tests
 BACKOFF_STEP = 20.0                  # pause after a rate-limit answer
 BACKOFF_BUDGET = 120.0               # ... but never more than this in total per scan: a persistent limit must not turn into an hour of sleeping
 
@@ -259,7 +261,11 @@ def hybrid_inputs(ctx, client, symbol: str, asof: dt.date, expiry: dt.date, base
     notes: list[str] = []
     quote = quote or client.get_stock_quote(symbol)
     bars: Optional[list[dict[str, Any]]] = None
-    if hasattr(client, "get_daily_bars"):
+    cache = getattr(ctx, "daily_cache", None)
+    cached = cache.get((symbol, asof)) if cache is not None else None
+    if cached is not None:                                           # completed daily candles do not change during the day: one fetch per stock
+        bars = cached
+    elif hasattr(client, "get_daily_bars"):
         now = service_mod._india_now().replace(tzinfo=None)
         start = (now - dt.timedelta(days=lcfg.history_days)).replace(hour=9, minute=15, second=0, microsecond=0)
         try:
@@ -271,6 +277,10 @@ def hybrid_inputs(ctx, client, symbol: str, asof: dt.date, expiry: dt.date, base
             notes.append(f"Breeze daily candles were unavailable ({str(exc)[:80]}): stored bhavcopy closes were used for the trend.")
         if len(got) >= lcfg.min_bars:
             bars = got
+            if cache is not None:
+                for k in [k for k in cache if k[1] != asof]:         # yesterday's entries are no longer needed
+                    cache.pop(k, None)
+                cache[(symbol, asof)] = got
     if bars is None:
         bars = [b for b in base.bars]
         if not any("closes were used" in n for n in notes):
@@ -315,12 +325,64 @@ def _evaluate_stock(ctx, client: BreezeMarketClient, row: Row, hist: list[dict[s
     return res, quote["ltp"], None
 
 
+WS_WAIT = 8.0                         # seconds to wait for ticks after subscribing
+WS_TOLERANCE = 0.02                   # a websocket price this far from a REST quote taken moments later means the feed is not trusted
+
+
+def ws_quotes(client, symbols: list[str], req: dict[str, Any], service_mod, wait_s: float = WS_WAIT) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Prices for `symbols` from the Breeze websocket: no REST call per stock. Returns (quotes, info); info["status"] says what happened.
+    Nothing is trusted blindly: the feed is skipped outside market hours (there are no ticks), and the highest-turnover prices it returns are
+    checked against a real REST quote (2 calls); a disagreement beyond WS_TOLERANCE discards the whole feed. Anything unexpected returns no quotes
+    and the caller prices by REST, so a feed problem costs time, never wrong prices."""
+    info: dict[str, Any] = {"status": "off"}
+    if req.get("use_ws") is False:
+        return {}, info
+    if not hasattr(client, "feed"):
+        info["status"] = "not available"
+        return {}, info
+    if not req.get("use_ws_after_hours") and not service_mod.market_session()["open"]:
+        info["status"] = "skipped: market closed (no ticks outside the session)"
+        return {}, info
+    feed = client.feed()
+    try:
+        started = feed.start(symbols)
+        feed.wait(symbols, timeout=wait_s)
+        ticks = feed.prices(symbols)
+    except MarketDataError as exc:
+        if _fatal(exc):
+            raise
+        info["status"] = f"unavailable: {str(exc)[:140]}"
+        return {}, info
+    finally:
+        feed.stop()
+    info.update(subscribed=started["subscribed"], not_subscribed=len(started["skipped"]), ticked=len(ticks))
+    if not ticks:
+        info["status"] = "no ticks arrived in time"
+        return {}, info
+    worst = 0.0
+    for sym in sorted(ticks, key=lambda x: -(ticks[x].get("ttv") or 0))[:2]:      # the most traded stocks tick most often: the best test
+        try:
+            rest = client.get_stock_quote(sym)
+        except MarketDataError as exc:
+            if _fatal(exc):
+                raise
+            info["check"] = "could not be run"
+            continue
+        diff = abs(ticks[sym]["ltp"] / rest["ltp"] - 1) if rest.get("ltp") else 0.0
+        worst = max(worst, diff)
+        if diff > WS_TOLERANCE:
+            info["status"] = f"discarded: {sym} was {diff:.1%} away from a REST quote taken moments later"
+            return {}, info
+    info.update(status="ok", check_max_diff_pct=round(100 * worst, 2))
+    return ticks, info
+
+
 def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: LiveScanJob, service_mod,
                   lcfg: Optional[LiveScanConfig] = None) -> dict[str, Any]:
     """The whole scan. `service_mod` is fno.service (passed in to avoid an import cycle). `req` options: shortlist, top_n, max_calls,
     expiry, symbols, quote_all (default true), refresh (true = evaluate only the named symbols, skip stage A)."""
     lcfg = lcfg or LiveScanConfig()
-    t0 = time.time()
+    t0 = _clock()
     limiter = client.limiter or GLOBAL_LIMITER
     calls0 = limiter.used_today
     asof = service_mod._india_now().date()
@@ -348,74 +410,107 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
     def spent() -> int:
         return limiter.used_today - calls0
 
+    deadline = t0 + float(req.get("max_seconds") or lcfg.max_seconds)
+    stage_a_deadline = t0 + 0.6 * (deadline - t0)                  # pricing may use at most 60% of the time, the rest is for the full evaluations
+
     def room(need: int) -> Optional[str]:
+        if _clock() > deadline:
+            return "this scan's time limit was reached"
         if spent() + need > budget:
             return "this scan's call budget was reached"
         if limiter.remaining_today <= lcfg.reserve_calls + need:
             return "the day's Breeze allowance was reached (a reserve is kept for single-stock use)"
         return None
 
-    # ---- stage A: live prices for every eligible stock, then re-rank
+    # ---- universe: the N most traded F&O stocks (default), or the whole market
+    scope = str(req.get("scope") or "top_traded")
+    if scope not in ("top_traded", "whole_market"):
+        scope = "top_traded"
+    if scope == "top_traded" and not symbols:
+        pool = len(rows)
+        rows = sorted(rows, key=lambda r: (-(r.opt_volume or 0), r.symbol))[:n_full]
+        notes.append(f"Scope: the {len(rows)} most traded F&O stocks, ranked by option contracts traded in the last stored bhavcopy (of {pool} eligible). "
+                     "These have the tightest option quotes. Choose Whole market to scan everything.")
+
+    # ---- stage A: live prices (websocket first, REST for what is missing), then re-rank
     stage_a = "not run"
+    price_info: dict[str, Any] = {"websocket": 0, "rest": 0, "websocket_status": "off"}
+    if (want_quotes and data_day < asof) or refresh:
+        job.stage, job.total, job.done = "reading live prices (websocket)", len(rows), 0
+        ticks, wsinfo = ws_quotes(client, [r.symbol for r in rows], req, service_mod)
+        quotes.update(ticks)
+        price_info.update(websocket=len(ticks), websocket_status=wsinfo.get("status"), websocket_detail=wsinfo)
+        if wsinfo.get("status", "").startswith(("discarded", "unavailable", "no ticks")):
+            notes.append(f"Live websocket prices were not used ({wsinfo['status']}); prices were fetched one stock at a time instead.")
     if want_quotes:
         if data_day >= asof:
             stage_a = "skipped: the stored bhavcopy already is today's"
-        elif len(rows) + n_full * 3 + 10 > budget - spent() or limiter.remaining_today < len(rows) + n_full * 3 + lcfg.reserve_calls + 10:
-            # one quote per stock plus about 3 calls for each full evaluation; the SDK's symbol lookup is local and costs no call
-            stage_a = "skipped: the call budget or the day's allowance cannot cover a price for every stock plus the full evaluations"
-            notes.append(f"Live prices were not fetched for every stock ({stage_a.split(': ', 1)[1]}); the ranking is the stored end-of-day one, "
-                         f"and only the shortlisted stocks are live. Raise the call budget or lower the number of stocks to evaluate.")
         else:
-            job.stage, job.total, job.done = "refreshing live prices for every stock", len(rows), 0
-            for i, row in enumerate(rows):
-                job.current, job.calls = row.symbol, spent()
-                if job.cancel.is_set():
-                    stopped = "cancelled"
-                    break
-                try:
-                    q = client.get_stock_quote(row.symbol)
-                    if q and q.get("ltp"):
-                        quotes[row.symbol] = q
-                except MarketDataError as exc:
-                    if _fatal(exc):
-                        raise
-                    if _rate_limited(exc):
-                        _backoff(backoff)
-                    quote_failed[row.symbol] = str(exc)[:160]
-                    systemic = {k: v for k, v in quote_failed.items() if not per_symbol_problem(v)}
-                    if not quotes and len(systemic) >= min(8, len(rows)):          # eight shared failures and not one price: stop spending calls, say why
-                        first = next(iter(systemic.items()))
-                        raise MarketDataError(f"Breeze returned no live price for the first {len(systemic)} stocks, so the scan stopped. "
-                                              f"First error ({first[0]}): {first[1]}")
-                job.done = i + 1
-            # second pass: stocks Breeze did not answer for a SHARED reason (empty or non-JSON body, gateway error) get one more try after a pause,
-            # now that the pace has slowed. Per-symbol problems (unknown code, no data) are not retried.
-            again = [r for r in rows if r.symbol in quote_failed and not per_symbol_problem(quote_failed[r.symbol])][:80]
-            if again and not stopped and not job.cancel.is_set():
-                job.stage, job.total, job.done = "retrying stocks Breeze did not answer", len(again), 0
-                _backoff(backoff)
-                for i, row in enumerate(again):
+            todo = [r for r in rows if r.symbol not in quotes]
+            if scope == "whole_market" and quotes and len(todo) > 40:          # the feed covered most: REST only fills a few gaps
+                notes.append(f"{len(todo) - 40} stock(s) had no websocket tick and were ranked on their stored price; REST priced 40 of the gaps.")
+                todo = todo[:40]
+            if todo and (len(todo) + n_full * 3 + 10 > budget - spent() or limiter.remaining_today < len(todo) + n_full * 3 + lcfg.reserve_calls + 10):
+                stage_a = "skipped: the call budget or the day's allowance cannot cover a price for every stock plus the full evaluations"
+                notes.append(f"Live prices were not fetched for every stock ({stage_a.split(': ', 1)[1]}); the ranking is the stored end-of-day one, "
+                             f"and only the shortlisted stocks are live. Raise the call budget or lower the number of stocks to evaluate.")
+            else:
+                job.stage, job.total, job.done = "refreshing live prices stock by stock", len(todo), 0
+                for i, row in enumerate(todo):
                     job.current, job.calls = row.symbol, spent()
-                    if job.cancel.is_set() or room(2):
+                    if job.cancel.is_set():
+                        stopped = "cancelled"
+                        break
+                    if _clock() > stage_a_deadline:
+                        notes.append(f"Pricing stopped after {i} of {len(todo)} stocks because of the time limit ({int(deadline - t0)} s for the whole scan); the rest "
+                                     f"were ranked on their stored end-of-day price. Breeze may be throttling: the pace slows itself down, which takes longer.")
                         break
                     try:
                         q = client.get_stock_quote(row.symbol)
                         if q and q.get("ltp"):
                             quotes[row.symbol] = q
-                            quote_failed.pop(row.symbol, None)
                     except MarketDataError as exc:
                         if _fatal(exc):
                             raise
+                        if _rate_limited(exc):
+                            _backoff(backoff)
                         quote_failed[row.symbol] = str(exc)[:160]
+                        systemic = {k: v for k, v in quote_failed.items() if not per_symbol_problem(v)}
+                        if not quotes and len(systemic) >= min(8, len(todo)):          # eight shared failures and not one price: stop spending calls, say why
+                            first = next(iter(systemic.items()))
+                            raise MarketDataError(f"Breeze returned no live price for the first {len(systemic)} stocks, so the scan stopped. "
+                                                  f"First error ({first[0]}): {first[1]}")
                     job.done = i + 1
-            stage_a = f"{len(quotes)} of {len(rows)} stocks priced live"
-            if quotes and not stopped:
-                rows = rerank_with_live(rows, quotes, asof, cfg)
-                moved = sum(1 for r in rows[:n_full] if r.eod_rank and r.eod_rank > n_full)
-                if moved:
-                    notes.append(f"Live prices moved {moved} stock(s) into the evaluated {n_full} that the end-of-day ranking would have missed.")
+                # second pass: stocks Breeze did not answer for a SHARED reason (empty or non-JSON body, gateway error) get one more try after a pause,
+                # now that the pace has slowed. Per-symbol problems (unknown code, no data) are not retried.
+                again = [r for r in todo if r.symbol in quote_failed and not per_symbol_problem(quote_failed[r.symbol])][:80]
+                if again and not stopped and not job.cancel.is_set() and _clock() <= stage_a_deadline:
+                    job.stage, job.total, job.done = "retrying stocks Breeze did not answer", len(again), 0
+                    _backoff(backoff)
+                    for i, row in enumerate(again):
+                        job.current, job.calls = row.symbol, spent()
+                        if job.cancel.is_set() or room(2):
+                            break
+                        try:
+                            q = client.get_stock_quote(row.symbol)
+                            if q and q.get("ltp"):
+                                quotes[row.symbol] = q
+                                quote_failed.pop(row.symbol, None)
+                        except MarketDataError as exc:
+                            if _fatal(exc):
+                                raise
+                            quote_failed[row.symbol] = str(exc)[:160]
+                        job.done = i + 1
+                price_info["rest"] = len(quotes) - price_info["websocket"]
+                stage_a = f"{len(quotes)} of {len(rows)} stocks priced live" + (
+                    f" ({price_info['websocket']} by websocket, {price_info['rest']} by REST)" if price_info["websocket"] else "")
+                if quotes and not stopped:
+                    rows = rerank_with_live(rows, quotes, asof, cfg)
+                    moved = sum(1 for r in rows[:n_full] if r.eod_rank and r.eod_rank > n_full)
+                    if moved:
+                        notes.append(f"Live prices moved {moved} stock(s) into the evaluated {n_full} that the end-of-day ranking would have missed.")
     elif refresh:
-        stage_a = "skipped: refreshing named stocks"
+        stage_a = (f"refreshing named stocks ({price_info['websocket']} priced by websocket)" if price_info["websocket"] else "skipped: refreshing named stocks")
     rows_all = rows
     if quote_failed:                                               # a stock Breeze would not price is not worth four more calls: take the next best
         rows = [r for r in rows if r.symbol not in quote_failed]
@@ -491,10 +586,10 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
     return {"mode": "scan", "source": "breeze-live", "asof": asof.isoformat(), "expiry": expiry.isoformat(), "issue": None, "note": note,
             "data_notes": notes, "universe": universe, "eligible": len(rows_all), "shortlisted": len(rows), "fetched": len(rows) - len(failed) - len(unreached),
             "nothing_passed": nothing, "failed": failed, "not_reached": unreached, "stopped": stopped or None, "refresh": refresh,
-            "stage_a": stage_a, "priced_live": len(quotes), "quote_failed": quote_failed,
+            "stage_a": stage_a, "priced_live": len(quotes), "quote_failed": quote_failed, "scope": scope, "price_source": price_info,
             "quote_failed_summary": summarise_failures(quote_failed), "failed_summary": summarise_failures(failed), "app_version": service_mod.APP_VERSION,
             "pacing": limiter.stats() if hasattr(limiter, "stats") else None,
             "ranking_day": data_day.isoformat() if data_day else None, "skipped": {}, "market": market,
             "top_shortlist": [{"symbol": r.symbol, "score": round(r.score, 1), "bias": r.regime.trend} for r in rows[:10] if getattr(r, "regime", None)],
-            "ideas": ideas, "api_calls": job.calls, "calls_remaining_today": limiter.remaining_today, "elapsed_s": round(time.time() - t0, 1),
+            "ideas": ideas, "api_calls": job.calls, "calls_remaining_today": limiter.remaining_today, "elapsed_s": round(_clock() - t0, 1),
             "config": {"risk_budget": cfg.risk_budget, "min_score": cfg.min_score, "shortlist": len(rows), "max_calls": budget}}

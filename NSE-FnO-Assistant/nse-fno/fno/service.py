@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import os
+import re
 import sys
 import threading
 import zlib
@@ -39,7 +40,7 @@ from . import probability as prob
 from .expiry import default_lot_size, monthly_expiries
 from .models import Structure, Suggestion
 from .breeze_market import GLOBAL_LIMITER, BreezeMarketClient, MarketDataError
-from . import live_scan
+from . import bhavcopy_export, live_scan
 from .scanner import ScanConfig, market_context, scan as market_scan
 from .selector import suggest
 from .summary import SummaryIndex
@@ -77,6 +78,7 @@ class Context:
     _breeze_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _cal_cache: dict = field(default_factory=dict, repr=False)
     _live: live_scan.LiveScanManager = field(default_factory=live_scan.LiveScanManager, repr=False)
+    daily_cache: dict = field(default_factory=dict, repr=False)      # (symbol, day) -> completed daily candles from Breeze, fetched once a day
     breeze_codes: dict = field(default_factory=dict, repr=False)      # NSE symbol -> Breeze stock code, shared by every scan in this process
 
     def calibration_path(self, source: str) -> Path:
@@ -861,9 +863,54 @@ def sync_bhavcopy(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
                      **status(ctx)})
 
 
+def _export_args(req: dict[str, Any]) -> tuple[str, Optional[dt.date], Optional[dt.date], list[str]]:
+    kind = str(req.get("kind") or "backup").strip().lower()
+    start = _parse_day(req.get("from"), "from") if req.get("from") else None
+    end = _parse_day(req.get("to"), "to") if req.get("to") else None
+    raw = req.get("symbols") or ""
+    names = raw if isinstance(raw, list) else re.split(r"[,\s]+", str(raw))
+    symbols: list[str] = []
+    for n in names:
+        if str(n).strip():
+            sym = _sym({"symbol": n})
+            if sym not in symbols:
+                symbols.append(sym)
+    if len(symbols) > 100:
+        raise ServiceError("Name at most 100 stocks.")
+    return kind, start, end, symbols
+
+
+def export_plan(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
+    """What an export of the stored bhavcopy would contain (days, size, file name), or why it cannot be made. Read-only and cheap."""
+    kind, start, end, symbols = _export_args(req)
+    try:
+        return jsonable(bhavcopy_export.plan(ctx.store, kind, start, end, symbols))
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
+
+
+def export_bhavcopy(ctx: Context, req: dict[str, Any]) -> bhavcopy_export.ExportFile:
+    """Build an export in a temporary file. The caller sends it and then calls .cleanup()."""
+    kind, start, end, symbols = _export_args(req)
+    try:
+        return bhavcopy_export.build(ctx.store, kind, start, end, symbols, APP_VERSION)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
+
+
 def import_bhavcopy(ctx: Context, name: str, data: bytes) -> dict[str, Any]:
     if len(data) > 200 * 1024 * 1024:
         raise ServiceError("That file is too large (limit 200 MB).")
+    try:
+        restored = bhavcopy_export.restore(ctx.store, data)           # a backup made by Export: checked completely, then written
+    except ValueError as exc:
+        raise ServiceError(f"{name or 'The backup'} could not be restored: {exc}") from exc
+    if restored:
+        ctx._cache.clear()
+        return jsonable({"imported": {"date": restored["last"], "name": name,
+                                      "message": f"restored {restored['restored']} days from a backup ({restored['first']} to {restored['last']})"
+                                                 + (f", {restored['overwritten']} replaced" if restored["overwritten"] else "")},
+                         "restored": restored, **status(ctx)})
     r = ctx.store.import_bytes(data)
     ctx._cache.clear()
     if r.status == "error":
@@ -1006,6 +1053,8 @@ def live_scan_start(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
     symbols = req.get("symbols")
     if symbols is not None and (not isinstance(symbols, list) or len(symbols) > 60):
         raise ServiceError("symbols must be a list of at most 60 symbols.")
+    if req.get("scope") not in (None, "", "top_traded", "whole_market"):
+        raise ServiceError("scope must be top_traded or whole_market.")
     for key in ("shortlist", "top_n", "max_calls"):
         if req.get(key) is not None:
             _f(req, key, 0, 1, 1000)

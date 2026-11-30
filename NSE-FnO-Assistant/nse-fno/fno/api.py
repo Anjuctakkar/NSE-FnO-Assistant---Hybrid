@@ -31,6 +31,11 @@ from typing import Any, Awaitable, Callable, Optional
 
 from . import service
 
+try:                       # build_router needs FastAPI, the engine and Backend do not. `Request` must be a MODULE-level name: with postponed annotations
+    from fastapi import Request     # FastAPI looks `request: Request` up in the module, and an import inside build_router is invisible to it (it then
+except ImportError:                 # treats `request` as a required query parameter and every upload answers 422)
+    Request = Any  # type: ignore[misc,assignment]
+
 
 class Backend:
     def __init__(self, ctx: service.Context, fetch_bars: Optional[Callable[[str], Awaitable[list[dict[str, Any]]]]] = None,
@@ -104,6 +109,14 @@ class Backend:
     async def live_scan_cancel(self, req: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(service.live_scan_cancel, self.ctx, req)
 
+    async def export_plan(self, req: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(service.export_plan, self.ctx, req)
+
+    async def export_file(self, req: dict[str, Any]):
+        """Builds the export in a temporary file (a few at a time) and returns it; the route sends it and then deletes it."""
+        async with self.heavy():
+            return await asyncio.to_thread(service.export_bhavcopy, self.ctx, req)
+
     async def calibrate(self, req: dict[str, Any]) -> dict[str, Any]:
         async with self.heavy():
             return await asyncio.to_thread(service.run_calibrate, self.ctx, req)
@@ -123,6 +136,8 @@ class _Null:
 def build_router(backend: Backend, require_user, require_admin):
     """FastAPI router for /api/fno/*. require_user / require_admin are the dashboard's auth dependencies."""
     from fastapi import APIRouter, Depends, HTTPException, Request
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
 
     r = APIRouter(prefix="/api/fno")
 
@@ -197,6 +212,16 @@ def build_router(backend: Backend, require_user, require_admin):
     @r.post("/calibrate", dependencies=[Depends(require_admin)])         # writes the shared calibration record
     async def calibrate(payload: dict[str, Any]):
         return await call(backend.calibrate(payload))
+
+    @r.get("/bhavcopy/export/plan", dependencies=[Depends(require_user)])
+    async def bhavcopy_export_plan(request: Request):
+        return await call(backend.export_plan(dict(request.query_params)))
+
+    @r.get("/bhavcopy/export", dependencies=[Depends(require_user)])     # read-only: the stored files are public NSE data
+    async def bhavcopy_export(request: Request):
+        f = await call(backend.export_file(dict(request.query_params)))
+        return FileResponse(f.path, media_type=f.content_type, filename=f.filename, background=BackgroundTask(f.cleanup),
+                            headers={"Cache-Control": "no-store"})
 
     @r.post("/bhavcopy/sync", dependencies=[Depends(require_admin)])
     async def sync(payload: dict[str, Any]):

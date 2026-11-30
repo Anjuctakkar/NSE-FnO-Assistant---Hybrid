@@ -321,13 +321,26 @@
       <select id="fnoHist"><option value="90">3 months (the minimum)</option><option value="180">6 months</option><option value="365" selected>1 year (recommended)</option></select>
       <div class="btns"><button id="fnoSyncLatest" class="small" type="button">Sync latest</button><button id="fnoSync" class="small" type="button">Sync history</button><button id="fnoStop" class="small" type="button" hidden>Stop</button><button id="fnoImport" class="small" type="button">Import file…</button></div>
       <div class="hint">NSE F&amp;O bhavcopy contains end-of-day settlement data, not live or intraday quotes. Sync checks for newly published files.</div></div>
+    <div id="fnoExportWrap" hidden>
+      <div class="sec-title">Export stored data</div>
+      <label for="fnoExpKind">Format</label>
+      <select id="fnoExpKind"><option value="backup">Backup (.zip): restore it with Import file</option><option value="csv">Contract rows (.csv)</option><option value="summary">Stock summary (.csv): one row per stock per day</option></select>
+      <div class="row2"><div><label for="fnoExpFrom">From</label><input type="date" id="fnoExpFrom" /></div><div><label for="fnoExpTo">To</label><input type="date" id="fnoExpTo" /></div></div>
+      <div id="fnoExpSymsWrap" hidden><label for="fnoExpSyms">Stocks (optional, comma separated)</label><input id="fnoExpSyms" placeholder="TCS, INFY" autocomplete="off" /></div>
+      <div class="btns"><button id="fnoExport" class="small" type="button">Download…</button></div>
+      <div class="hint" id="fnoExpHint">Leave the dates empty for everything stored. Take a backup before you redeploy: on a host without a persistent disk the stored days are wiped at every deploy or restart.</div>
+      <div class="status" id="fnoExpMsg"></div>
+    </div>
     <input type="file" id="fnoFile" accept=".zip,.csv" hidden />
     <div class="status" id="fnoDataMsg"></div>
   </div>
   <div class="fno-sec"><h2>What to look at</h2>
     <div class="seg" role="group" aria-label="What to look at"><button type="button" id="fnoModeMkt" class="on" aria-pressed="true">Whole market</button><button type="button" id="fnoModeOne" aria-pressed="false">One stock</button></div>
-    <div id="fnoLiveScanWrap" style="display:none"><label for="fnoLiveN">Stocks to evaluate in full</label>
+    <div id="fnoLiveScanWrap" style="display:none"><label for="fnoLiveScope">Scan</label>
+      <select id="fnoLiveScope"><option value="top_traded" selected>Top most-traded F&amp;O stocks (fast)</option><option value="whole_market">Whole market (slower)</option></select>
+      <label for="fnoLiveN">Number of stocks</label>
       <input type="number" id="fnoLiveN" value="30" min="5" max="120" step="5" />
+      <label class="chk"><input type="checkbox" id="fnoLiveWs" checked /> Use live websocket prices when available</label>
       <div class="hint" id="fnoLiveBudget">Every eligible stock is priced live (1 Breeze call each, evenly spaced) and re-ranked on today's price; the best of them are then evaluated on live option chains (about 3 calls each).</div></div>
     <div id="fnoAutoWrap" style="display:none"><label class="chk"><input type="checkbox" id="fnoAutoLive" /> Auto-refresh live data in market hours</label>
       <div class="hint" id="fnoAutoMsg">Re-pulls the stocks on screen every 5 minutes (single stock) or 10 minutes (the best 8 market ideas, about 32 Breeze calls). Pauses when the market is closed or the tab is hidden.</div></div>
@@ -424,11 +437,13 @@
     $("#fnoIvWrap").style.display = S.source === "synthetic" ? "" : "none";
     $("#fnoAsofWrap").style.display = real ? "" : "none";
     $("#fnoModeMkt").disabled = false;
+    const ew = $("#fnoExportWrap");
+    if (ew) { ew.hidden = !(b && b.days); if (b && b.days) { for (const id of ["#fnoExpFrom", "#fnoExpTo"]) { $(id).min = b.first; $(id).max = b.last; } } }
     $("#fnoLiveScanWrap").style.display = live && S.mode === "market" ? "" : "none";
     $("#fnoAutoWrap").style.display = live ? "" : "none";
     if (!live) { stopAuto(); $("#fnoAutoLive").checked = false; }
     const bb = S.status && S.status.breeze_budget;
-    if (live && bb) $("#fnoLiveBudget").textContent = `Breeze calls today: ${bb.used_today} used, ${bb.remaining_today} left of ${bb.per_day} (about ${bb.per_minute} a minute). A whole-market scan first prices every eligible stock live (1 call each, about 2 to 3 minutes), then evaluates the best on live option chains (about 3 calls each).`;
+    if (live && bb) $("#fnoLiveBudget").textContent = `Breeze calls today: ${bb.used_today} used, ${bb.remaining_today} left of ${bb.per_day} (about ${bb.per_minute} a minute). "Top most-traded" prices only the busiest F&O stocks (about 4 calls each in all, around 2 minutes for 30). "Whole market" prices every eligible stock first: by websocket in market hours (almost no calls), otherwise 1 call each.`;
     S.host.querySelector('[data-t="bt"]').hidden = live;
     $("#fnoRunBt").style.display = live || S.mode !== "one" ? "none" : "";
     $("#fnoFut").disabled = live;
@@ -802,13 +817,33 @@
     return !err && !stopped;
   }
 
+  async function doExport() {
+    const kind = val("#fnoExpKind"), qs = new URLSearchParams({ kind });
+    if (val("#fnoExpFrom")) qs.set("from", val("#fnoExpFrom"));
+    if (val("#fnoExpTo")) qs.set("to", val("#fnoExpTo"));
+    if (kind !== "backup" && val("#fnoExpSyms").trim()) qs.set("symbols", val("#fnoExpSyms").trim());
+    const b = $("#fnoExport"); b.disabled = true;
+    say("#fnoExpMsg", busy("Checking what would be exported…"));
+    try {
+      const plan = await api("/bhavcopy/export/plan?" + qs);                       // refused with a reason BEFORE a download starts
+      const size = plan.bytes_estimate == null ? "" : ` · about ${plan.bytes_estimate >= 1048576 ? (plan.bytes_estimate / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(plan.bytes_estimate / 1024)) + " KB"}`;
+      say("#fnoExpMsg", `Downloading <b>${esc(plan.filename)}</b>: ${plan.days} days (${esc(fdate(plan.first))} to ${esc(fdate(plan.last))})${size}.${plan.notes.length ? " " + esc(plan.notes.join(" ")) : ""}`, "pos");
+      const a = document.createElement("a");
+      a.href = API + "/bhavcopy/export?" + qs; a.download = plan.filename; a.style.display = "none";
+      document.body.appendChild(a); a.click(); a.remove();
+    } catch (e) { say("#fnoExpMsg", esc(e.message), "err"); }
+    b.disabled = false;
+  }
+
   async function doImport(file) {
     if (!file) return;
     say("#fnoDataMsg", busy("Importing " + file.name + "…"));
     try {
       const buf = await file.arrayBuffer();
       const r = await api("/bhavcopy/import?name=" + encodeURIComponent(file.name), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: buf });
-      S.status = r; say("#fnoDataMsg", `Imported ${esc(fdate(r.imported.date))}: ${esc(r.imported.message)}.`);
+      S.status = r; say("#fnoDataMsg", r.restored
+        ? `Restored <b>${r.restored.restored}</b> days from a backup (${esc(fdate(r.restored.first))} to ${esc(fdate(r.restored.last))})${r.restored.overwritten ? `, ${r.restored.overwritten} replaced` : ""}. The stock summaries rebuild the next time you scan.`
+        : `Imported ${esc(fdate(r.imported.date))}: ${esc(r.imported.message)}.`);
       renderStatus(); await loadSymbols();
     } catch (e) { say("#fnoDataMsg", esc(e.message), "err"); }
     $("#fnoFile").value = "";
@@ -1115,7 +1150,8 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
   /** Whole-market scan on live Breeze data: stage A prices every stock, stage B evaluates the best on live chains. */
   async function runLiveScan() {
     const b = $("#fnoRunSug"); b.disabled = true; setTab("sug"); S.view = "scan";
-    const req = Object.assign(params(), { top_n: 10, shortlist: Math.max(5, Math.min(120, +val("#fnoLiveN") || 30)) });
+    const req = Object.assign(params(), { top_n: 10, shortlist: Math.max(5, Math.min(120, +val("#fnoLiveN") || 30)), scope: val("#fnoLiveScope") || "top_traded",
+      use_ws: $("#fnoLiveWs").checked });
     if (val("#fnoExpiry")) req.expiry = val("#fnoExpiry");
     delete req.asof; delete req.symbol;
     try {
@@ -1130,7 +1166,7 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
     if (!old || old.source !== "breeze-live" || S.liveBusy) return;
     const syms = (old.ideas || []).slice(0, 8).map(i => i.symbol);
     if (!syms.length) { say("#fnoMsg", "There are no ideas to refresh. Run Find trades first.", "err"); return; }
-    const req = Object.assign(params(), { symbols: syms, refresh: true, shortlist: syms.length, top_n: syms.length });
+    const req = Object.assign(params(), { symbols: syms, refresh: true, shortlist: syms.length, top_n: syms.length, use_ws: $("#fnoLiveWs").checked });
     if (old.expiry) req.expiry = old.expiry;
     delete req.asof; delete req.symbol;
     const st = await liveJob(req, "Refreshing live data");
@@ -1162,9 +1198,10 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
   function liveStrip(r) {
     if (r.source !== "breeze-live" || r.api_calls == null) return "";
     const failed = Object.entries(r.failed || {}), rf = r.refreshed;
+    const ps = r.price_source || {}, src = ps.websocket ? ` · prices: ${ps.websocket} by websocket${ps.rest ? `, ${ps.rest} by REST` : ""}` : (ps.websocket_status && !["off", "not used"].includes(ps.websocket_status) ? ` · websocket ${esc(ps.websocket_status)}` : "");
     const stageA = r.priced_live ? `${r.priced_live} of ${r.eligible} stocks priced live and re-ranked on today's moves` : (r.refresh ? "refresh of the stocks on screen" : r.stage_a && r.stage_a !== "not run" ? esc(r.stage_a) : "");
     return `<div class="hint" style="margin:6px 0 10px">Live data: ${stageA ? stageA + " · " : ""}${r.fetched} of ${r.shortlisted} evaluated on live option chains${r.ranking_day ? ` · history from the ${esc(fdate(r.ranking_day))} bhavcopy` : ""} · ${r.api_calls} Breeze calls (${r.calls_remaining_today} left today) · ${r.elapsed_s}s
-      <button type="button" class="small" id="fnoRefreshLive" style="margin-left:8px">Refresh live data</button></div>`
+      ${src} <button type="button" class="small" id="fnoRefreshLive" style="margin-left:8px">Refresh live data</button></div>`
       + (rf ? `<div class="hint" style="margin:-4px 0 10px">Refreshed ${rf.count} ideas at ${esc(rf.at)}.${rf.dropped.length ? ` No longer qualifying: ${esc(rf.dropped.join(", "))}.` : ""}</div>` : "")
       + (r.stopped ? `<div class="note bad">The scan stopped early: ${esc(r.stopped)}. Not evaluated: ${esc((r.not_reached || []).slice(0, 12).join(", "))}${(r.not_reached || []).length > 12 ? "…" : ""}.</div>` : "")
       + ((r.quote_failed_summary || []).length ? `<div class="note bad"><b>Why stocks could not be priced live</b> (app ${esc(r.app_version || "?")}):<ul class="why">${r.quote_failed_summary.map(g => `<li>${esc(g.reason)} · <b>${g.count}</b> stock${g.count > 1 ? "s" : ""} (e.g. ${esc(g.examples.join(", "))})${g.hint ? `<br><span class="hint">${esc(g.hint)}</span>` : ""}</li>`).join("")}</ul>${r.pacing && r.pacing.penalties ? `<div class="hint">Pace slowed ${r.pacing.penalties} time${r.pacing.penalties > 1 ? "s" : ""}; calls are now spaced ${r.pacing.min_interval}s apart.</div>` : ""}</div>` : "")
@@ -1348,6 +1385,8 @@ ${cmpRow("Net P&amp;L", "total_net_pnl", sinr, m, rm)}${cmpRow("Profit factor", 
     $("#fnoSyncLatest").addEventListener("click", () => doSync({}));
     $("#fnoStop").addEventListener("click", () => { S.syncStop = true; say("#fnoDataMsg", busy("Stopping after this batch…")); });
     $("#fnoImport").addEventListener("click", () => $("#fnoFile").click());
+    $("#fnoExport").addEventListener("click", doExport);
+    $("#fnoExpKind").addEventListener("change", () => { $("#fnoExpSymsWrap").hidden = $("#fnoExpKind").value === "backup"; say("#fnoExpMsg", ""); });
     $("#fnoFile").addEventListener("change", e => doImport(e.target.files[0]));
     $("#fnoRunSug").addEventListener("click", runPrimary);
     $("#fnoAutoLive").addEventListener("change", e => setAuto(e.target.checked));

@@ -79,4 +79,17 @@ def test_ui_shows_the_symbol_diagnosis_steps_and_the_end_of_day_fallback_banner(
 def test_ui_explains_failures_by_reason_and_no_longer_claims_five_calls_per_stock():
     js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
     assert "quote_failed_summary" in js and "Why stocks could not be priced live" in js and "st.app_version" in js
-    assert "about 5 calls each" not in js and "prices every eligible stock live" in js
+    assert "about 5 calls each" not in js and "prices every eligible stock first" in js
+
+
+def test_ui_offers_the_scan_scope_and_websocket_choices_and_shows_where_prices_came_from():
+    js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
+    assert 'id="fnoLiveScope"' in js and 'value="top_traded" selected' in js and 'value="whole_market"' in js and 'id="fnoLiveWs"' in js
+    assert 'scope: val("#fnoLiveScope")' in js and "use_ws: $(\"#fnoLiveWs\").checked" in js and "r.price_source" in js and "by websocket" in js
+
+
+def test_ui_has_the_export_card_with_a_pre_check_and_a_restore_message():
+    js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
+    assert 'id="fnoExportWrap"' in js and 'id="fnoExpKind"' in js and 'value="backup"' in js and 'value="csv"' in js and 'value="summary"' in js
+    assert 'api("/bhavcopy/export/plan?"' in js and 'API + "/bhavcopy/export?"' in js and "async function doExport" in js          # checked before the download starts
+    assert "r.restored" in js and "Restored <b>" in js and "Take a backup before you redeploy" in js

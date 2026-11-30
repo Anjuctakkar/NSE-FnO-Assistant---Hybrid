@@ -93,6 +93,8 @@ class FakeBreeze:
 
 def setup(monkeypatch_today=True):
     ctx = market()
+    ctx.daily_cache.clear()                                         # per-day candle cache and code cache must not leak between tests
+    ctx.breeze_codes.clear()
     today = ctx.store.dates()[-1] + dt.timedelta(days=1)
     service._india_now = lambda: dt.datetime.combine(today, dt.time(11, 0), tzinfo=IST)
     return ctx, today
@@ -103,7 +105,7 @@ def run(req=None, client=None, lcfg=None):
     client = client or FakeBreeze(today=today)
     client.today = today
     job = live_scan.LiveScanJob("t")
-    out = live_scan.run_live_scan(ctx, dict({"min_score": 0}, **(req or {})), client, job, service, lcfg or live_scan.LiveScanConfig(reserve_calls=0))
+    out = live_scan.run_live_scan(ctx, dict({"min_score": 0, "scope": "whole_market"}, **(req or {})), client, job, service, lcfg or live_scan.LiveScanConfig(reserve_calls=0))
     return out, client, job
 
 
@@ -199,7 +201,7 @@ def test_stage_a_is_skipped_when_the_stored_bhavcopy_already_is_todays():
     day = ctx.store.dates()[-1]
     service._india_now = lambda: dt.datetime.combine(day, dt.time(16, 0), tzinfo=IST)
     client = FakeBreeze(today=day)
-    out = live_scan.run_live_scan(ctx, {"shortlist": 2, "min_score": 0}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+    out = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 2, "min_score": 0}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
     assert out["stage_a"].startswith("skipped: the stored bhavcopy already is today") and out["priced_live"] == 0
 
 
@@ -308,7 +310,7 @@ def test_only_one_scan_runs_at_a_time_and_it_can_be_cancelled():
     mgr = live_scan.LiveScanManager()
 
     def work(job):
-        return live_scan.run_live_scan(ctx, {"shortlist": 6, "min_score": 0}, client, job, service, live_scan.LiveScanConfig(reserve_calls=0))
+        return live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 6, "min_score": 0}, client, job, service, live_scan.LiveScanConfig(reserve_calls=0))
 
     job, started = mgr.start(work)
     again, started2 = mgr.start(work)
@@ -327,7 +329,7 @@ def test_only_one_scan_runs_at_a_time_and_it_can_be_cancelled():
 def test_a_failed_scan_reports_the_reason_and_frees_the_slot():
     ctx, today = setup()
     mgr = live_scan.LiveScanManager()
-    job, _ = mgr.start(lambda j: live_scan.run_live_scan(ctx, {"shortlist": 2}, FakeBreeze(fatal="checksum mismatch", today=today), j, service))
+    job, _ = mgr.start(lambda j: live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 2}, FakeBreeze(fatal="checksum mismatch", today=today), j, service))
     for _ in range(100):
         if job.state not in ("queued", "running"):
             break
@@ -514,7 +516,7 @@ def test_the_reported_message_no_longer_stops_a_whole_market_scan():
     original, slept = _no_sleep()
     try:
         with sdk:
-            out = live_scan.run_live_scan(ctx, {"shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service,
+            out = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service,
                                           live_scan.LiveScanConfig(reserve_calls=0))
     finally:
         live_scan._sleep = original
@@ -530,7 +532,7 @@ def test_a_dead_session_still_stops_the_scan_with_a_clear_message():
     client, sdk = real_client({s: "Invalid session token" for s in SEEDS}, today)
     with sdk:
         try:
-            live_scan.run_live_scan(ctx, {"shortlist": 3}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+            live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
             raise AssertionError("expected the scan to stop")
         except BreezeFatalError as e:
             assert "session token" in str(e).casefold()
@@ -593,11 +595,11 @@ def test_symbol_to_code_lookups_are_kept_across_scans_so_a_repeat_scan_makes_non
     ctx.breeze_codes.clear()
     first, sdk1 = real_client({}, today)
     with sdk1:
-        live_scan.run_live_scan(ctx, {"shortlist": 2, "min_score": 0}, first, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+        live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 2, "min_score": 0}, first, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
         looked_up = list(first._connect().names)
     second, sdk2 = real_client({}, today)
     with sdk2:
-        live_scan.run_live_scan(ctx, {"shortlist": 2, "min_score": 0}, second, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+        live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 2, "min_score": 0}, second, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
         again = list(second._connect().names)
     assert len(looked_up) >= 6 and again == []                                       # six stocks priced the first time, nothing looked up the second
 
@@ -660,7 +662,7 @@ def test_stocks_breeze_did_not_answer_get_a_second_pass_and_most_recover():
     original, slept = _no_sleep()
     try:
         with sdk:
-            out = live_scan.run_live_scan(ctx, {"shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+            out = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
     finally:
         live_scan._sleep = original
     assert out["priced_live"] == 5 and list(out["quote_failed"]) == ["FFF"] and cls.counts["BBB"] == 2 and cls.counts["FFF"] == 2     # one retry each, no more
@@ -721,3 +723,188 @@ def test_the_default_pace_comes_from_the_calls_per_minute_unless_set():
         assert RL.from_env().base_interval == 1.0
         os.environ["BREEZE_MIN_INTERVAL"] = "2.5"
         assert RL.from_env().base_interval == 2.5
+
+
+# ---------------------------------------------------------------- time limit
+def _ticking_clock(step):
+    t = [0.0]
+
+    def clock():
+        t[0] += step
+        return t[0]
+    return clock
+
+
+def test_a_scan_that_runs_out_of_time_stops_gracefully_and_says_what_it_did_not_reach():
+    original = live_scan._clock
+    live_scan._clock = _ticking_clock(1.0)                                         # every look at the clock costs one second
+    try:
+        out, client, _ = run({"shortlist": 4, "max_seconds": 8})
+    finally:
+        live_scan._clock = original
+    assert out["priced_live"] < 6 and any("time limit" in n for n in out["data_notes"])
+    assert out["stopped"] and "time limit" in out["stopped"] and len(out["not_reached"]) >= 1
+    assert out["elapsed_s"] > 0
+
+
+def test_a_scan_with_enough_time_is_unaffected_by_the_limit():
+    out, client, _ = run({"shortlist": 3})
+    assert out["priced_live"] == 6 and out["stopped"] is None and not any("time limit" in n for n in out["data_notes"])
+    assert live_scan.LiveScanConfig().max_seconds == 900.0
+
+
+# ---------------------------------------------------------------- websocket prices, scope, candle cache
+class FakeFeed:
+    """Stands in for BreezeFeed."""
+
+    def __init__(self, ticks, error=None):
+        self.ticks, self.error, self.stopped = ticks, error, False
+
+    def start(self, symbols):
+        if self.error:
+            raise MarketDataError(self.error)
+        return {"subscribed": len(symbols), "skipped": {}}
+
+    def wait(self, symbols, timeout=8.0, min_fraction=0.95, poll=0.25):
+        return len(self.prices(symbols))
+
+    def prices(self, symbols=None):
+        return {s: dict(q) for s, q in self.ticks.items() if symbols is None or s in symbols}
+
+    def stop(self):
+        self.stopped = True
+
+
+class WsFakeBreeze(FakeBreeze):
+    ws_factor, ws_skip, ws_error = 1.004, (), None
+
+    def feed(self):
+        ticks = {}
+        for i, s in enumerate(SEEDS):
+            if s in self.ws_skip:
+                continue
+            px = round(bars_for(s)[-1]["close"] * self.ws_factor, 2)
+            ticks[s] = {"ltp": px, "open": px, "high": px * 1.002, "low": px * 0.998, "ttv": 1e6 * (i + 1), "source": "websocket"}
+        self.last_feed = FakeFeed(ticks, self.ws_error)
+        return self.last_feed
+
+
+def ws_run(req=None, **attrs):
+    ctx, today = setup()
+    client = WsFakeBreeze(today=today)
+    for k, v in attrs.items():
+        setattr(client, k, v)
+    out, _, _ = run(dict({"use_ws_after_hours": True, "shortlist": 3}, **(req or {})), client)
+    return out, client
+
+
+def test_websocket_prices_replace_the_per_stock_quote_calls():
+    out, client = ws_run()
+    assert out["price_source"]["websocket"] == 6 and out["price_source"]["rest"] == 0 and out["price_source"]["websocket_status"] == "ok"
+    assert out["stage_a"] == "6 of 6 stocks priced live (6 by websocket, 0 by REST)" and out["priced_live"] == 6
+    assert client.kinds.count("quote") == 2                                     # only the two cross-check quotes, not six
+    assert client.kinds.count("daily") == 3 and client.kinds.count("chain") == 3
+    assert out["api_calls"] == 2 + 3 + 3 * 2                                    # 2 cross-checks + 3 daily + 3 stocks x (call chain + put chain): 11, not ~200
+    assert client.last_feed.stopped and out["price_source"]["websocket_detail"]["check_max_diff_pct"] < 0.1
+
+
+def test_a_websocket_price_that_disagrees_with_rest_discards_the_whole_feed():
+    out, client = ws_run(ws_factor=1.10)                                        # 10% away from the REST quote
+    assert out["price_source"]["websocket"] == 0 and out["price_source"]["websocket_status"].startswith("discarded")
+    assert out["priced_live"] == 6 and out["price_source"]["rest"] == 6         # every stock was priced by REST instead
+    assert any("websocket prices were not used" in n for n in out["data_notes"])
+
+
+def test_a_feed_that_delivers_nothing_or_cannot_connect_falls_back_to_rest():
+    out, client = ws_run(ws_skip=tuple(SEEDS))
+    assert out["price_source"]["websocket_status"] == "no ticks arrived in time" and out["priced_live"] == 6 and out["price_source"]["rest"] == 6
+    out, client = ws_run(ws_error="ICICI Breeze live feed could not connect (Exception: socket closed).")
+    assert out["price_source"]["websocket_status"].startswith("unavailable") and out["priced_live"] == 6
+    assert any("socket closed" in n for n in out["data_notes"])
+
+
+def test_ticks_for_only_some_stocks_are_completed_by_rest():
+    out, client = ws_run(ws_skip=("CCC", "EEE"))
+    assert out["price_source"]["websocket"] == 4 and out["price_source"]["rest"] == 2 and out["priced_live"] == 6
+    assert out["stage_a"] == "6 of 6 stocks priced live (4 by websocket, 2 by REST)"
+
+
+def test_no_websocket_is_attempted_outside_market_hours_or_when_switched_off():
+    ctx, today = setup()
+    service._india_now = lambda: dt.datetime.combine(dt.date(2026, 11, 28), dt.time(11, 0), tzinfo=IST)       # a Saturday
+    client = WsFakeBreeze(today=today)
+    out = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service,
+                                  live_scan.LiveScanConfig(reserve_calls=0))
+    assert out["price_source"]["websocket_status"].startswith("skipped: market closed") and out["price_source"]["websocket"] == 0
+    out, client = ws_run({"use_ws": False})
+    assert out["price_source"]["websocket_status"] == "off" and out["priced_live"] == 6
+
+
+def test_a_refresh_prices_the_named_stocks_by_websocket_and_reuses_those_prices():
+    out, client = ws_run({"symbols": ["AAA", "BBB"], "refresh": True, "shortlist": 2})
+    assert out["price_source"]["websocket"] == 2 and client.kinds.count("quote") == 2                  # the cross-check only
+    assert client.kinds.count("daily") == 2 and client.kinds.count("chain") == 2                       # no per-stock quote in stage B
+    assert out["stage_a"] == "refreshing named stocks (2 priced by websocket)"
+
+
+def test_the_default_scope_scans_only_the_most_traded_stocks():
+    ctx, today = setup()
+    rows = live_scan.shortlist_rows(ctx, today, service.strategy_config({}), live_scan.LiveScanConfig(), None, [])[0]
+    expected = [r.symbol for r in sorted(rows, key=lambda r: (-(r.opt_volume or 0), r.symbol))[:3]]
+    client = FakeBreeze(today=today)
+    out = live_scan.run_live_scan(ctx, {"shortlist": 3, "min_score": 0}, client, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+    assert out["scope"] == "top_traded" and out["eligible"] == 3 and set(client.seen) == set(expected)
+    assert out["api_calls"] == 3 + 3 * 3 and any("most traded F&O stocks" in n for n in out["data_notes"])     # 3 quotes + 3 full evaluations, not 6 quotes
+    whole = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, FakeBreeze(today=today), live_scan.LiveScanJob("t"), service,
+                                    live_scan.LiveScanConfig(reserve_calls=0))
+    assert whole["scope"] == "whole_market" and whole["eligible"] == 6
+    odd = live_scan.run_live_scan(ctx, {"scope": "nonsense", "shortlist": 3, "min_score": 0}, FakeBreeze(today=today), live_scan.LiveScanJob("t"), service,
+                                  live_scan.LiveScanConfig(reserve_calls=0))
+    assert odd["scope"] == "top_traded"                                                                        # an unknown scope falls back to the safe default
+
+
+def test_completed_daily_candles_are_fetched_once_a_day_per_stock():
+    ctx, today = setup()
+    first = FakeBreeze(today=today)
+    live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, first, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+    second = FakeBreeze(today=today)
+    out = live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, second, live_scan.LiveScanJob("t"), service,
+                                  live_scan.LiveScanConfig(reserve_calls=0))
+    assert first.kinds.count("daily") == 3 and second.kinds.count("daily") == 0 and out["ideas"] is not None        # the repeat scan saved 3 calls
+    assert all(k[1] == today for k in ctx.daily_cache)
+    tomorrow = today + dt.timedelta(days=1)
+    service._india_now = lambda: dt.datetime.combine(tomorrow, dt.time(11, 0), tzinfo=IST)
+    third = FakeBreeze(today=tomorrow)
+    live_scan.run_live_scan(ctx, {"scope": "whole_market", "shortlist": 3, "min_score": 0}, third, live_scan.LiveScanJob("t"), service, live_scan.LiveScanConfig(reserve_calls=0))
+    assert third.kinds.count("daily") == 3 and all(k[1] == tomorrow for k in ctx.daily_cache)                      # a new day fetches again and drops yesterday's
+
+
+def test_the_hosted_router_exposes_the_live_scan_start_status_and_cancel_routes():
+    try:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+    except ImportError:
+        print("  (fastapi is not installed: the hosted-router live-scan test was skipped)")
+        return
+    from fno.api import Backend, build_router
+    ctx, today = setup()
+    fake = FakeBreeze(today=today)
+    original = service._breeze_client_from_request
+    service._breeze_client_from_request = lambda req: fake
+    try:
+        app = FastAPI()
+        app.include_router(build_router(Backend(ctx), lambda: None, lambda: None))
+        client = TestClient(app)
+        r = client.post("/api/fno/live-scan/start", json={"scope": "whole_market", "shortlist": 2, "min_score": 0})
+        assert r.status_code == 200 and r.json()["job"]
+        for _ in range(200):
+            st = client.get("/api/fno/live-scan/status", params={"id": r.json()["job"]}).json()
+            if st["state"] not in ("queued", "running"):
+                break
+            time.sleep(0.05)
+        assert st["state"] == "done" and st["result"]["shortlisted"] == 2 and st["app_version"] == service.APP_VERSION
+        assert client.get("/api/fno/live-scan/status", params={"id": "nope"}).status_code == 400
+        assert client.post("/api/fno/live-scan/cancel", json={"id": "nope"}).status_code == 400
+        assert client.post("/api/fno/live-scan/start", json={"scope": "sideways"}).status_code == 400
+    finally:
+        service._breeze_client_from_request = original

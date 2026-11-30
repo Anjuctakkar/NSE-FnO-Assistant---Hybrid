@@ -303,6 +303,11 @@ class BreezeMarketClient:
         self._sleep: Callable[[float], None] = time.sleep  # injectable for tests
         self.retry_delays: tuple[float, ...] = (2.0, 6.0)  # pauses before the 2nd and 3rd attempt of a transient failure
 
+    def feed(self) -> Any:
+        """A websocket price feed (fno.breeze_feed.BreezeFeed) on this client's session. Imported here to avoid a cycle."""
+        from .breeze_feed import BreezeFeed
+        return BreezeFeed(self)
+
     def _secrets(self) -> tuple[str, ...]:
         return (self.api_key, self.api_secret, self.session_token)
 
