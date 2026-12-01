@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 
-from fno.backtest import edge_vs_random, run_backtest, simulate_position, summarize
+from fno.backtest import edge_vs_random, run_backtest, simulate_position, summarize, trade_record
 from fno.config import CostModel, MarketConfig, StrategyConfig
 from fno.data import SyntheticProvider
 from fno.demo_data import make_synthetic_bars
@@ -161,3 +161,46 @@ def test_forward_evaluation_log_dedupes_and_replays():
     early = evaluate_log(path, prov, CM, MKT, upto=sug.asof)         # no data after the suggestion yet
     assert early["open_positions"] == 1 and early["rows"][0]["status"] == "open"
     json.dumps(ev, default=str)
+
+
+def _replayed(sug, prov, upto=None):
+    return simulate_position(sug, prov, prov.trading_dates("TEST", sug.asof, upto), CM, MKT)
+
+
+def test_the_replay_returns_the_daily_path_the_spots_and_the_exit_prices():
+    bars, prov, i, sug = one_suggestion()
+    dates = prov.trading_dates("TEST", sug.asof)
+    sim = _replayed(sug, prov)
+    path = sim["path"]
+    assert path[0][0] == sug.asof.isoformat() and path[0][1] == sim["entry_spot"] and path[0][2] <= 0                  # day 0: only the entry slippage is lost
+    assert all(len(p) == 3 and isinstance(p[2], float) for p in path) and [p[0] for p in path] == sorted(p[0] for p in path)
+    assert len(path) <= 1 + len([d for d in dates if d > sug.asof])
+    if sim["status"] == "open":
+        assert sim["exit_prices"] is None and sim["last_date"] == dates[-1] and path[-1][0] == dates[-1].isoformat() and sim["last_spot"] == path[-1][1]
+    else:
+        assert path[-1][0] == sim["exit_date"].isoformat() and sim["last_date"] == sim["exit_date"] and len(sim["exit_prices"]) == len(sug.structure.legs)
+
+
+def test_per_leg_exit_prices_add_up_to_the_reported_gross_pnl():
+    """The log's trade detail shows each leg's P&L from the exit prices; they must reproduce the position's gross P&L exactly."""
+    bars, prov, i, sug = one_suggestion()
+    sim = _replayed(sug, prov)
+    assert sim["status"] != "open", "the fixture suggestion is expected to finish within the stored data"
+    by_leg = sum(l.side * (p - l.entry_price) * sug.structure.units(l) for l, p in zip(sug.structure.legs, sim["exit_prices"]))
+    assert abs(by_leg - sim["gross_pnl"]) < 0.05, (by_leg, sim["gross_pnl"])
+    assert abs(sim["gross_pnl"] - sim["costs"] - sim["net_pnl"]) < 0.02
+
+
+def test_evaluation_rows_carry_the_detail_the_log_needs_and_stay_json_safe():
+    bars, prov, i, sug = one_suggestion()
+    path = os.path.join(tempfile.mkdtemp(), "log.jsonl")
+    log_suggestions(path, [sug])
+    row = evaluate_log(path, prov, CM, MKT)["rows"][0]
+    for key in ("path", "exit_prices", "entry_spot", "last_spot", "last_date", "legs", "attribution", "costs", "gross_pnl", "r_multiple", "p_win", "pop"):
+        assert key in row, key
+    assert row["path"][0][0] == sug.asof.isoformat() and row["entry_spot"] == row["path"][0][1]
+    early = evaluate_log(path, prov, CM, MKT, upto=sug.asof)["rows"][0]                                                  # nothing replayed yet
+    assert early["status"] == "open" and early["exit_prices"] is None and len(early["path"]) == 1 and early["last_date"] == sug.asof.isoformat()
+    json.dumps([row, early])
+    flat = {k: v for k, v in trade_record(sug, _replayed(sug, prov)).items()}
+    assert "path" not in flat                                                                                           # backtest trades stay compact

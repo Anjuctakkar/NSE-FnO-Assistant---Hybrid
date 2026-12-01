@@ -91,7 +91,10 @@ def evaluate_entries(entries: list[dict[str, Any]], provider_for, cm: CostModel 
             continue
         row = trade_record(sug, sim)
         row.update(id=e.get("id"), taken=bool(e.get("taken")), logged_at=e.get("logged_at"),
-                   status=sim["status"], open_gross_pnl=sim["gross_pnl"] if sim["status"] == "open" else None)
+                   status=sim["status"], open_gross_pnl=sim["gross_pnl"] if sim["status"] == "open" else None,
+                   # what the log's trade detail draws: exit fills per leg, the spots, and one [date, spot, mark P&L] per day replayed
+                   exit_prices=sim.get("exit_prices"), entry_spot=sim.get("entry_spot"), last_spot=sim.get("last_spot"),
+                   last_date=sim["last_date"].isoformat() if sim.get("last_date") else None, path=sim.get("path") or [])
         rows.append(row)
     scored = [r for r in rows if r["exit_reason"] != "no_data"]
     open_rows = [r for r in scored if r["exit_reason"] == "open"]

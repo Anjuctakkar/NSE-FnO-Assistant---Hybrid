@@ -1,3 +1,4 @@
+import datetime as dt
 import shutil
 import subprocess
 from pathlib import Path
@@ -93,3 +94,65 @@ def test_ui_has_the_export_card_with_a_pre_check_and_a_restore_message():
     assert 'id="fnoExportWrap"' in js and 'id="fnoExpKind"' in js and 'value="backup"' in js and 'value="csv"' in js and 'value="summary"' in js
     assert 'api("/bhavcopy/export/plan?"' in js and 'API + "/bhavcopy/export?"' in js and "async function doExport" in js          # checked before the download starts
     assert "r.restored" in js and "Restored <b>" in js and "Take a backup before you redeploy" in js
+
+
+def _jsdom_node_path():
+    """Where node can find jsdom: FNO_JSDOM_PATH, NODE_PATH, a node_modules next to the project, or the usual scratch folder. None = not installed."""
+    import os
+    for cand in [os.environ.get("FNO_JSDOM_PATH"), os.environ.get("NODE_PATH"), str(Path(__file__).resolve().parent.parent / "node_modules"), "/tmp/jsd/node_modules"]:
+        if cand and (Path(cand) / "jsdom").exists():
+            return cand
+    return None
+
+
+def test_the_log_tab_expands_each_row_into_the_full_trade_in_a_real_dom():
+    """Runs the real fno.js in jsdom against real suggestions replayed by the real evaluation code. Skipped without node or jsdom."""
+    import json
+    import os
+    import tempfile
+    node = shutil.which("node")
+    jsd = _jsdom_node_path()
+    if not node or not jsd:
+        print("   (node or jsdom not available: the log DOM test was skipped; `npm install jsdom` to enable it)")
+        return
+    try:
+        from .test_service import seeded_ctx
+    except ImportError:
+        from test_service import seeded_ctx
+    from fno import service
+    ctx, _ = seeded_ctx()
+    dates = ctx.store.dates()
+    keys = ["id", "symbol", "asof", "structure", "exit_plan", "score", "reasons", "risk", "greeks", "pop", "win", "regime", "dte", "warnings", "source", "kind", "spot"]
+    entries, seen = [], set()
+    for d in list(reversed(dates[-6:-1])) + list(reversed(dates[:-25][::3])):      # the newest days are still open; the older ones finish
+        r = service.run_suggest(ctx, {"symbol": "TEST", "source": "bhavcopy", "asof": d.isoformat(), "min_score": 0, "allow_futures": False})
+        for s in r["suggestions"][:1]:
+            if (s["asof"], s["structure"]["name"]) not in seen:
+                seen.add((s["asof"], s["structure"]["name"]))
+                entries.append({**{k: s.get(k) for k in keys}, "logged_at": "2026-11-20T10:00:00", "taken": False})
+        if len(entries) >= 9:
+            break
+    assert len(entries) >= 3
+    base = next(e for e in entries if e["asof"] == max(x["asof"] for x in entries))                     # the newest suggestion, given a plan that cannot trigger before the data ends
+    still_open = dict(base, id="open1", exit_plan=dict(base["exit_plan"], profit_target=1e9, stop_loss=-1e9, exit_dte=-1, invalidation=None))
+    hostile = dict(entries[0], id="hostile", reasons=["<img src=x onerror=alert(1)>"] + list(entries[0]["reasons"]), asof=(dt.date.fromisoformat(entries[0]["asof"]) - dt.timedelta(days=1)).isoformat())
+    legacy = {k: v for k, v in dict(entries[1], id="legacy").items() if k not in ("win", "greeks", "reasons", "warnings", "regime", "source", "kind", "spot")}   # saved by an older version
+    legacy["risk"] = {k: v for k, v in legacy["risk"].items() if k != "score_parts"}
+    ghost = dict(entries[-1], id="ghost", symbol="GHOST")
+    entries = [hostile] + entries + [legacy, still_open, ghost]
+    evaluation = service.run_evaluate(ctx, {"entries": entries})
+    kinds = {r["status"] for r in evaluation["rows"]}
+    assert "no_data" in kinds and "open" in kinds and kinds - {"no_data", "open"}, kinds                 # the fixture must hold closed, open and unreadable trades
+    fixture = {"entries": entries, "evaluation": evaluation, "status": service.status(ctx)}
+    path = os.path.join(tempfile.mkdtemp(), "fixture.json")
+    Path(path).write_text(json.dumps(fixture), encoding="utf-8")
+    env = dict(os.environ, NODE_PATH=jsd)
+    r = subprocess.run([node, str(Path(__file__).parent / "ui_log_dom.js"), path], capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_ui_source_has_the_expandable_log_rows():
+    js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
+    for needle in ("function logDetail", "function summaryDetail", "function logLegs", "function logPath", 'aria-expanded', 'tr.logdetail', "Expand all", "Collapse all",
+                   "Legs and fills", "Plan against result", "Model win probability", "What drove the P&amp;L", "Click a row to open the full trade"):
+        assert needle in js, needle

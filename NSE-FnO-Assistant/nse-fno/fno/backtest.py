@@ -83,7 +83,8 @@ def simulate_position(sug: Suggestion, provider, dates: list[dt.date], cm: CostM
                       mkt: MarketConfig = MarketConfig()) -> dict[str, Any]:
     """Run a suggestion forward over `dates` (trading days after entry, ascending).
     Returns status ('target'|'stop'|'invalidation'|'time'|'expiry'|'open'), exit_date, gross_pnl, costs, net_pnl,
-    attribution, days_held and, for open positions, the current gross mark."""
+    attribution, days_held and, for open positions, the current gross mark. Also `path`: one [date, spot, mark P&L] per trading day replayed
+    (mid-price marks, before exit costs), `entry_spot`, and `last_spot` / `last_date` (the latest day replayed): what the log's trade detail draws."""
     s, plan, sym = sug.structure, sug.exit_plan, sug.symbol
     expiry, opened = s.expiry, s.opened
     c0 = provider.get_chain(sym, opened, expiry)
@@ -98,6 +99,8 @@ def simulate_position(sug: Suggestion, provider, dates: list[dt.date], cm: CostM
     prev_pnl, prev_ivs, prev_date = slip, ivs0, opened
     e_cost = entry_costs(s, cm)
     last_pnl = slip
+    path: list[list[Any]] = [[opened.isoformat(), round(prev_spot, 2), round(slip, 2)]]
+    entry_spot, last_spot, last_date = round(prev_spot, 2), round(prev_spot, 2), opened
 
     for d in dates:
         if d <= opened:
@@ -113,7 +116,8 @@ def simulate_position(sug: Suggestion, provider, dates: list[dt.date], cm: CostM
                 elif l.side > 0 and p > 0:
                     x_cost += order_cost(l.kind, -1, p, s.units(l), cm, exercised_intrinsic=p)
             _add(attr, _attribute(s, prev_spot, S, prev_ivs, [None] * len(s.legs), prev_date, expiry, mkt), gross - prev_pnl)
-            return _result("expiry", expiry, gross, e_cost + x_cost, attr, opened, expiry, prices)
+            path.append([expiry.isoformat(), round(S, 2), round(gross, 2)])
+            return _result("expiry", expiry, gross, e_cost + x_cost, attr, opened, expiry, prices, path=path, entry_spot=entry_spot, last_spot=round(S, 2))
         spot = provider.spot(sym, d)
         chain = provider.get_chain(sym, d, expiry)
         if spot is None:
@@ -123,6 +127,9 @@ def simulate_position(sug: Suggestion, provider, dates: list[dt.date], cm: CostM
         pnl = s.mark_pnl(prices)
         _add(attr, _attribute(s, prev_spot, spot, prev_ivs, ivs, prev_date, d, mkt), pnl - prev_pnl)
         prev_pnl, prev_ivs, prev_date, prev_spot, last_pnl = pnl, ivs, d, spot, pnl
+        last_spot, last_date = round(spot, 2), d
+        if len(path) < 400:
+            path.append([d.isoformat(), round(spot, 2), round(pnl, 2)])
 
         reason = None
         inv = plan.invalidation
@@ -140,10 +147,10 @@ def simulate_position(sug: Suggestion, provider, dates: list[dt.date], cm: CostM
                 fills.append(future_fill(m[0], -l.side, cm) if l.kind == "FUT" else fill_price(m[2], -l.side, cm, fallback_mid=m[0]))
             gross = s.mark_pnl(fills)
             attr["exit_slippage"] = gross - pnl                      # what the closing fills gave up versus the day's mid marks
-            return _result(reason, d, gross, e_cost + exit_costs(s, fills, cm), attr, opened, d, fills)
+            return _result(reason, d, gross, e_cost + exit_costs(s, fills, cm), attr, opened, d, fills, path=path, entry_spot=entry_spot, last_spot=last_spot)
     return {"status": "open", "exit_date": None, "gross_pnl": round(last_pnl, 2), "costs": e_cost, "net_pnl": round(last_pnl - e_cost, 2),
             "attribution": {k: round(v, 2) for k, v in attr.items()}, "days_held": ((dates[-1] if dates else opened) - opened).days,
-            "exit_prices": None}
+            "exit_prices": None, "path": path, "entry_spot": entry_spot, "last_spot": last_spot, "last_date": last_date}
 
 
 def _add(attr: dict[str, float], parts: dict[str, float], actual: float) -> None:
@@ -153,10 +160,12 @@ def _add(attr: dict[str, float], parts: dict[str, float], actual: float) -> None
 
 
 def _result(status: str, d: dt.date, gross: float, costs: float, attr: dict[str, float], opened: dt.date,
-            exit_date: dt.date, prices: list[float]) -> dict[str, Any]:
+            exit_date: dt.date, prices: list[float], path: Optional[list[list[Any]]] = None, entry_spot: Optional[float] = None,
+            last_spot: Optional[float] = None) -> dict[str, Any]:
     return {"status": status, "exit_date": exit_date, "gross_pnl": round(gross, 2), "costs": round(costs, 2),
             "net_pnl": round(gross - costs, 2), "attribution": {k: round(v, 2) for k, v in attr.items()},
-            "days_held": (exit_date - opened).days, "exit_prices": [round(p, 2) for p in prices]}
+            "days_held": (exit_date - opened).days, "exit_prices": [round(p, 2) for p in prices],
+            "path": path or [], "entry_spot": entry_spot, "last_spot": last_spot, "last_date": exit_date}
 
 
 def trade_record(sug: Suggestion, sim: dict[str, Any]) -> dict[str, Any]:

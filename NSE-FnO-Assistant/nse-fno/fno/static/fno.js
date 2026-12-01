@@ -199,6 +199,19 @@
 .fno .mini{border:1px solid var(--f-border);border-radius:6px;padding:8px 10px}
 .fno .mini .l{font-size:11.5px;color:var(--f-muted)} .fno .mini .v{font-size:15px;font-weight:650;margin-top:1px} .fno .mini .s{font-size:11.5px;color:var(--f-muted);margin-top:1px}
 .fno .sec-title{font-size:12px;color:var(--f-muted);font-weight:650;text-transform:uppercase;letter-spacing:.04em;margin:16px 0 6px}
+.fno tr.logrow{cursor:pointer} .fno tr.logrow:hover td{background:rgba(47,112,75,.06)} .fno tr.logrow.open td{background:rgba(47,112,75,.09)}
+.fno tr.logrow:focus-visible{outline:2px solid var(--f-info);outline-offset:-2px} .fno .caret{color:var(--f-muted);display:inline-block;width:14px}
+.fno td.caret{width:16px;padding-right:0}
+.fno tr.logdetail>td{background:#f6faf4;padding:12px 14px 14px;white-space:normal;border-top:0}
+.fno tr.logdetail .dgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 20px;align-items:start}
+.fno tr.logdetail .dgrid>.wide{grid-column:1/-1} .fno tr.logdetail .sec-title{margin:12px 0 6px}
+.fno tr.logdetail .grid4.g3{grid-template-columns:repeat(3,1fr)} .fno tr.logdetail .grid4.g4{grid-template-columns:repeat(4,1fr)}
+@media(max-width:700px){.fno tr.logdetail .grid4.g3,.fno tr.logdetail .grid4.g4{grid-template-columns:repeat(2,1fr)}}
+.fno .prog{margin:8px 0 2px} .fno .prog .ends{display:flex;justify-content:space-between;font-size:11.5px;color:var(--f-muted);margin-bottom:3px}
+.fno .prog .bar{position:relative;height:8px;border-radius:4px;background:linear-gradient(90deg,rgba(180,35,50,.28),rgba(120,120,120,.12) 50%,rgba(23,107,68,.30))}
+.fno .prog .bar i{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:#24392c;transform:translateX(-50%)}
+.fno .prog .bar b.zero{position:absolute;top:-2px;width:1px;height:12px;background:#6b7d70}
+.fno details.daily{margin-top:6px} .fno details.daily summary{cursor:pointer;font-size:12.5px;color:var(--f-muted)}
 .fno .sug-foot{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;padding:0 18px 16px}
 .fno .parts{display:grid;gap:7px}
 .fno .part{display:grid;grid-template-columns:140px 1fr 44px;align-items:center;gap:8px;font-size:12.5px}
@@ -1328,31 +1341,191 @@ ${cmpRow("Net P&amp;L", "total_net_pnl", sinr, m, rm)}${cmpRow("Profit factor", 
     } catch (e) { say("#fnoLogMsg", esc(e.message), "err"); b.disabled = false; }
   }
 
+  /* ------------------------------------------------------------------ log: expandable trade detail */
+  const EXIT_WORDS = { target: "Profit target reached", stop: "Stop-loss reached", invalidation: "Invalidation level broken", time: "Time exit, close to expiry", expiry: "Held to expiry" };
+  const ATTR_ROWS = [["entry_slippage", "Entry slippage (fills against mid)"], ["delta", "Stock direction (delta)"], ["gamma", "Big moves (gamma)"], ["theta", "Time decay (theta)"],
+    ["vega", "IV change (vega)"], ["exit_slippage", "Exit slippage"], ["unexplained", "Unexplained, higher-order"]];
+  const isoDay = n => new Date(n * 86400000).toISOString().slice(0, 10);
+  const dayNum = iso => Math.round(parseDay(iso).getTime() / 86400000);
+  const tileHtml = (l, v, s, tip) => `<div class="mini"${tip ? ` title="${esc(tip)}"` : ""}><div class="l">${l}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ""}</div>`;
+
+  function logLegs(e, o) {
+    const legs = e.structure.legs, unit = e.structure.lot_size || 1, exits = o && o.exit_prices && o.exit_prices.length === legs.length ? o.exit_prices : null;
+    let total = 0;
+    const rows = legs.map((l, i) => {
+      const units = (l.lots || 1) * unit, pnl = exits ? l.side * (exits[i] - l.entry_price) * units : null;
+      if (pnl != null) total += pnl;
+      const what = l.kind === "FUT" ? `Future <span class="mute">${esc(sdate(l.expiry))}</span>` : `${esc(sdate(l.expiry))} <b>${esc(l.strike)}</b> ${l.kind === "CE" ? "Call" : "Put"}`;
+      return `<tr><td><span class="badge ${l.side > 0 ? "buy" : "sell"}">${l.side > 0 ? "BUY" : "SELL"}</span></td><td>${what}</td><td class="r">${units.toLocaleString("en-IN")}</td><td class="r">${inr(l.entry_price, 2)}</td>` +
+             `<td class="r">${exits ? inr(exits[i], 2) : "—"}</td><td class="r">${pnl != null ? sinr(pnl) : "—"}</td></tr>`;
+    }).join("");
+    const foot = exits ? `<tr><td colspan="5"><b>Gross P&amp;L from the legs</b></td><td class="r"><b>${sinr(total)}</b></td></tr>` : "";
+    return `<table class="compact"><thead><tr><th>Action</th><th>Contract</th><th class="r">Units</th><th class="r">Entry</th><th class="r">${exits ? "Exit" : "Exit (not yet)"}</th><th class="r">P&amp;L</th></tr></thead><tbody>${rows}${foot}</tbody></table>` +
+      `<div class="hint">${legs[0].lots} lot${legs[0].lots > 1 ? "s" : ""} × ${unit} = ${(legs[0].lots * unit).toLocaleString("en-IN")} units. Entry prices are the suggested fills after assumed slippage; exit prices are the replayed closing fills.</div>`;
+  }
+
+  function logOutcome(e, o) {
+    if (!o) return `<div class="note info">Not checked yet. Press <b>Refresh outcomes</b> to replay this trade over the data that arrived after ${esc(fdate(e.asof))}.</div>`;
+    if (o.status === "no_data") return `<div class="note bad">Could not be checked: ${esc(o.error || "no data")}</div>`;
+    const st = STATUS[o.status] || [o.status, "mute"], open = o.status === "open";
+    const tiles = [tileHtml("Net P&amp;L", sinr(open ? o.net_pnl : o.net_pnl), open ? "so far, after entry costs" : "after all costs"),
+      tileHtml(open ? "Mark P&amp;L" : "Gross P&amp;L", sinr(open ? o.open_gross_pnl : o.gross_pnl), open ? "before exit costs" : "before costs"),
+      tileHtml("Costs", inr(o.costs), open ? "entry only so far" : "entry + exit charges"),
+      tileHtml("In risk units", `${sgn(o.r_multiple, 2)} R`, `R = planned risk ${inr(o.risk_unit)}`, "One R is the distance from entry to the stop-loss"),
+      tileHtml("Days held", `${o.days_held != null ? o.days_held : "—"}`, open ? "still open" : `exit ${esc(fdate(o.exit_date))}`),
+      tileHtml("Stock", o.last_spot != null ? inr(o.last_spot, 2) : "—", o.entry_spot != null ? `entry ${inr(o.entry_spot, 2)}${o.last_spot != null && o.entry_spot ? ` (${sgn(100 * (o.last_spot / o.entry_spot - 1), 1)}%)` : ""}` : "")].join("");
+    const story = open
+      ? `<b>Still open.</b> Replayed up to ${esc(fdate(o.last_date))}: neither the target, the stop, the invalidation level nor the time exit has triggered.`
+      : `<b>${esc(EXIT_WORDS[o.status] || o.status)}</b> on ${esc(fdate(o.exit_date))}, ${o.days_held} day${o.days_held === 1 ? "" : "s"} after entry: gross ${sinr(o.gross_pnl)} less costs ${inr(o.costs)} gives net ${sinr(o.net_pnl)}.`;
+    return `<div class="note ${open ? "info" : o.net_pnl > 0 ? "" : "bad"}"><span class="badge ${st[1]}">${esc(st[0])}</span> ${story}</div><div class="grid4 g3">${tiles}</div>`;
+  }
+
+  function logPlan(e, o) {
+    const p = e.exit_plan, span = p.profit_target - p.stop_loss;
+    const pnl = o && o.status !== "no_data" ? (o.status === "open" ? o.open_gross_pnl : o.gross_pnl) : null;
+    const at = v => clamp((v - p.stop_loss) / (span || 1) * 100, 0, 100);
+    const bar = span > 0 ? `<div class="prog"><div class="ends"><span>stop ${sinr(p.stop_loss)}</span><span>target ${sinr(p.profit_target)}</span></div>
+<div class="bar"><b class="zero" style="left:${at(0)}%" title="break-even"></b>${pnl != null ? `<i style="left:${at(pnl)}%" title="${esc(o.status === "open" ? "mark P&L now" : "gross P&L at exit")}"></i>` : ""}</div></div>` : "";
+    return `<table class="compact"><tbody>
+<tr><td>Take profit when the position is worth</td><td class="r">${sinr(p.profit_target)}</td></tr><tr><td>Cut the loss at</td><td class="r">${sinr(p.stop_loss)}</td></tr>
+<tr><td>Invalidation</td><td class="r">${p.invalidation ? `stock closes ${esc(p.invalidation[0])} ${inr(p.invalidation[1], 2)}` : "none"}</td></tr>
+<tr><td>Time exit</td><td class="r">${p.exit_dte} day${p.exit_dte === 1 ? "" : "s"} or fewer to expiry</td></tr></tbody></table>${bar}
+<div class="hint">Checked once a day on the closing prices, in this order: invalidation, stop, target, time. ${pnl != null ? "The marker shows where the position finished (or stands) between the stop and the target." : ""}</div>`;
+  }
+
+  function logRegime(e) {
+    const g = e.regime || {}, ok = v => v != null && !(typeof v === "number" && !isFinite(v));
+    const row = (l, v) => ok(v) ? `<tr><td>${l}</td><td class="r">${v}</td></tr>` : "";
+    return `<table class="compact"><tbody>${row("Trend", g.trend ? `${esc(g.trend)}${ok(g.trend_score) ? ` (score ${sgn(g.trend_score, 0)})` : ""}` : null)}${row("ADX (trend strength)", ok(g.adx) ? g.adx.toFixed(0) : null)}` +
+      `${row("RSI", ok(g.rsi) ? g.rsi.toFixed(0) : null)}${row("IV rank", ok(g.iv_rank) ? g.iv_rank.toFixed(0) : null)}${row("ATM implied volatility", ok(g.iv) ? pct(g.iv, 1) : null)}` +
+      `${row("Realised volatility (20 days)", ok(g.rv20) ? pct(g.rv20, 1) : null)}${row("IV minus realised", ok(g.vrp) ? sgn(100 * g.vrp, 1) + " pts" : null)}${row("Daily range (ATR)", ok(g.atr_pct) ? pct(g.atr_pct, 1) : null)}` +
+      `${row("Stock at the time", ok(e.spot) ? inr(e.spot, 2) : ok(g.spot) ? inr(g.spot, 2) : null)}</tbody></table>`;
+  }
+
+  function logModel(e, o) {
+    const c = e.win && e.win.calibrated;
+    const done = o && o.status && !["open", "no_data"].includes(o.status);
+    const verdictTxt = !c ? "" : done
+      ? ` This one <b class="${o.net_pnl > 0 ? "pos" : "neg"}">${o.net_pnl > 0 ? "made money" : "lost money"}</b>. A single trade proves nothing: judge the model on the win-rate table above, over many trades.`
+      : " Not resolved yet.";
+    return `${winBlock(e)}${c ? `<div class="hint">When it was suggested the model gave <b>${pct(c.p)}</b> (range ${pct(c.lo)} to ${pct(c.hi)}) that the trade would end with a net profit.${verdictTxt}</div>` : ""}`;
+  }
+
+  function logAttribution(o) {
+    if (!o || !o.attribution) return "";
+    const rows = ATTR_ROWS.filter(([k]) => o.attribution[k] != null).map(([k, l]) => `<tr><td>${l}</td><td class="r">${sinr(o.attribution[k])}</td></tr>`).join("");
+    return `<table class="compact"><tbody>${rows}</tbody></table><div class="hint">Where the mark-to-market profit or loss came from, day by day (a model split of the gross P&amp;L, not an exact one).</div>`;
+  }
+
+  function logPath(e, o) {
+    const p = o && o.path;
+    if (!p || p.length < 2) return o && o.status !== "no_data" ? `<div class="hint">No trading days have been replayed after the entry yet.</div>` : "";
+    const base = dayNum(p[0][0]), xs = p.map(r => dayNum(r[0]) - base), pl = e.exit_plan;
+    const chart = lineChart({ xs, series: [{ name: "Mark P&L (before exit costs)", ys: p.map(r => r[2]), color: "#2f704b", width: 2.4 },
+      { name: "Target", ys: xs.map(() => pl.profit_target), color: "#176b44", dash: "5 4", width: 1.4 }, { name: "Stop", ys: xs.map(() => pl.stop_loss), color: "#b42332", dash: "5 4", width: 1.4 }],
+      zero: true, height: 210, xfmt: v => sdate(isoDay(base + v)), xtip: v => fdate(isoDay(base + v)), aria: "Daily profit and loss of this trade against its target and stop" });
+    const rows = p.slice(-90).map(r => `<tr><td>${esc(fdate(r[0]))}</td><td class="r">${inr(r[1], 2)}</td><td class="r">${sinr(r[2])}</td></tr>`).join("");
+    return `${chart}<details class="daily"><summary>Day by day (${p.length} marks${p.length > 90 ? ", last 90 shown" : ""})</summary><div class="scroll" style="max-height:220px"><table class="compact"><thead><tr><th>Date</th><th class="r">Stock</th><th class="r">Mark P&amp;L</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  }
+
+  function logDetail(e, o) {
+    const fut = e.kind === "futures" || e.structure.legs.some(l => l.kind === "FUT");
+    const why = (e.reasons || []).length ? `<ul class="why plain">${e.reasons.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="hint">No reasons were saved with this entry.</div>`;
+    const warns = (e.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("");
+    const sp = e.risk && e.risk.score_parts ? scoreBlock(e) : "";
+    const exp = e.structure.legs[0].expiry;
+    const head = `<div class="hint" style="margin:0 0 8px"><b>${esc(e.symbol)} · ${esc(e.structure.name)}</b> · suggested ${esc(fdate(e.asof))} · expires ${esc(fdate(exp))}${e.dte != null ? ` (${e.dte} days at entry)` : ""} · score ${e.score != null ? Number(e.score).toFixed(0) : "—"}` +
+      `${e.source ? ` · ${esc(e.source)} data` : ""}${e.taken ? " · <b>you took this trade</b>" : ""}</div>`;
+    return `${head}${logOutcome(e, o)}
+<div class="dgrid">
+<div><div class="sec-title">Legs and fills</div>${logLegs(e, o)}</div>
+<div><div class="sec-title">Plan against result</div>${logPlan(e, o)}</div>
+${o && o.path && o.path.length > 1 ? `<div class="wide"><div class="sec-title">Profit and loss day by day</div>${logPath(e, o)}</div>` : ""}
+<div><div class="sec-title">Risk when suggested</div>${e.risk ? riskTiles(Object.assign({}, e, { kind: fut ? "futures" : e.kind })) : ""}</div>
+<div><div class="sec-title">Greeks when suggested</div>${e.greeks ? greekTiles(e.greeks, fut) : ""}</div>
+<div><div class="sec-title">Model win probability</div>${logModel(e, o)}</div>
+${o && o.attribution ? `<div><div class="sec-title">What drove the P&amp;L</div>${logAttribution(o)}</div>` : ""}
+<div><div class="sec-title">Market when suggested</div>${logRegime(e)}</div>
+<div><div class="sec-title">Why it was suggested</div>${why}${warns}${sp}</div>
+</div><div class="hint">Assumed filled at the suggested prices on ${esc(fdate(e.asof))}; real fills differ.${e.logged_at ? ` Added to your log ${esc(String(e.logged_at).replace("T", " "))}.` : ""}</div>`;
+  }
+
+  function summaryDetail(x) {
+    if (!x || !x.trades) return `<div class="hint">No finished trades in this group yet.</div>`;
+    const dash = v => v == null ? "—" : v;
+    const tiles = [tileHtml("Net P&amp;L", sinr(x.total_net_pnl), `${x.trades} finished`), tileHtml("Average win", sinr(x.avg_win), x.avg_loss != null ? `average loss ${sinr(x.avg_loss)}` : ""),
+      tileHtml("Profit factor", dash(x.profit_factor), "profit won per ₹1 lost"), tileHtml("Worst drawdown", inr(x.max_drawdown), `longest losing streak ${x.longest_losing_streak}`),
+      tileHtml("Win rate range", x.win_rate_ci90 ? `${x.win_rate_ci90[0]}% to ${x.win_rate_ci90[1]}%` : "—", "90% range: the win rate is uncertain with few trades"),
+      tileHtml("Costs", inr(x.total_costs), x.costs_pct_of_gross_profit != null ? `${x.costs_pct_of_gross_profit}% of gross profit` : ""),
+      tileHtml("Expectancy range", x.expectancy_r_ci90 ? `${sgn(x.expectancy_r_ci90[0], 2)} to ${sgn(x.expectancy_r_ci90[1], 2)} R` : "—", x.expectancy_distinguishable_from_zero ? "differs from zero" : "cannot yet be told from zero"),
+      tileHtml("Average hold", `${dash(x.avg_days_held)} days`, "")].join("");
+    const grp = (title, obj, label) => obj && Object.keys(obj).length ? `<div><div class="sec-title">${title}</div><table class="compact"><thead><tr><th></th><th class="r">Trades</th><th class="r">Win rate</th><th class="r">Avg R</th><th class="r">Net P&amp;L</th></tr></thead><tbody>${Object.entries(obj).map(([k, v]) =>
+      `<tr><td>${esc(label ? label(k) : k)}</td><td class="r">${v.trades}</td><td class="r">${v.win_rate}%</td><td class="r">${sgn(v.avg_r, 2)}</td><td class="r">${sinr(v.net_pnl)}</td></tr>`).join("")}</tbody></table></div>` : "";
+    const attr = x.attribution ? `<div><div class="sec-title">What drove the P&amp;L</div><table class="compact"><tbody>${ATTR_ROWS.filter(([k]) => x.attribution[k] != null).map(([k, l]) => `<tr><td>${l}</td><td class="r">${sinr(x.attribution[k])}</td></tr>`).join("")}</tbody></table></div>` : "";
+    const m = x.calibration && x.calibration.managed;
+    const cal = m ? `<div><div class="sec-title">Model against reality</div><div class="hint" style="margin:0 0 6px">On average the model gave <b>${m.mean_predicted}%</b> for a net profit; <b>${m.mean_realised}%</b> actually made one (${m.n} trades${m.brier_skill != null ? `, Brier skill ${m.brier_skill}` : ""}).</div>` +
+      (m.buckets && m.buckets.length ? `<table class="compact"><thead><tr><th>Model said</th><th class="r">Realised</th><th class="r">Trades</th></tr></thead><tbody>${m.buckets.map(b => `<tr><td>${b.predicted}%</td><td class="r">${b.realised}%</td><td class="r">${b.trades}</td></tr>`).join("")}</tbody></table>` : "") + `</div>` : "";
+    return `<div class="grid4 g4">${tiles}</div><div class="dgrid" style="margin-top:12px">${grp("By structure", x.by_strategy)}${grp("By how it ended", x.by_exit, k => (STATUS[k] || [k])[0])}${grp("By IV rank when suggested", x.by_iv_rank)}${attr}${cal}</div>`;
+  }
+
   function renderLog() {
     const el = $("#fnoPanLog"); $("#fnoLogN").textContent = S.log.length;
     if (!S.log.length) { el.innerHTML = `<div class="empty">Your log is empty.<br>Press <b>Add to my log</b> on a suggestion. They are kept in this browser, and you can check how each one played out later.</div>`; return; }
+    S.logOpen = S.logOpen || new Set(); S.sumOpen = S.sumOpen || {};
+    const ids = new Set(S.log.map(e => e.id)); S.logOpen.forEach(id => { if (!ids.has(id)) S.logOpen.delete(id); });
+    const NCOL = 11;
     const rows = S.log.slice().reverse().map(e => {
-      const o = S.out[e.id], st = o ? STATUS[o.status] || [o.status, "mute"] : null, plan = e.exit_plan;
-      return `<tr><td>${sdate(e.asof)}</td><td><b>${esc(e.symbol)}</b></td><td>${esc(e.structure.name)}</td><td class="r">${e.risk.net_premium ? (e.risk.net_premium > 0 ? "cr " : "db ") + inr(Math.abs(e.risk.net_premium)) : "—"}</td>
+      const o = S.out[e.id], st = o ? STATUS[o.status] || [o.status, "mute"] : null, plan = e.exit_plan, open = S.logOpen.has(e.id);
+      return `<tr class="logrow${open ? " open" : ""}" data-row="${esc(e.id)}" tabindex="0" role="button" aria-expanded="${open}" title="Click for the full trade"><td class="caret">${open ? "▾" : "▸"}</td><td>${sdate(e.asof)}</td><td><b>${esc(e.symbol)}</b></td><td>${esc(e.structure.name)}</td><td class="r">${e.risk.net_premium ? (e.risk.net_premium > 0 ? "cr " : "db ") + inr(Math.abs(e.risk.net_premium)) : "—"}</td>
 <td class="r">${sinr(plan.profit_target)} / ${sinr(plan.stop_loss)}</td><td>${st ? `<span class="badge ${st[1]}" ${o.error ? `title="${esc(o.error)}"` : ""}>${st[0]}</span>` : '<span class="mute">not checked</span>'}</td>
 <td class="r">${o && o.status !== "no_data" ? sinr(o.net_pnl) : "—"}</td><td class="r">${o && o.days_held != null ? o.days_held + "d" : "—"}</td>
-<td><input type="checkbox" data-taken="${esc(e.id)}" ${e.taken ? "checked" : ""} aria-label="I took this trade" /></td><td><button class="small" data-rm="${esc(e.id)}" aria-label="Remove">✕</button></td></tr>`;
+<td><input type="checkbox" data-taken="${esc(e.id)}" ${e.taken ? "checked" : ""} aria-label="I took this trade" /></td><td><button class="small" data-rm="${esc(e.id)}" aria-label="Remove">✕</button></td></tr>` +
+        (open ? `<tr class="logdetail"><td colspan="${NCOL}">${logDetail(e, o)}</td></tr>` : "");
     }).join("");
     let sum = "";
     if (S.outSummary) {
-      const A = S.outSummary.all, T = S.outSummary.taken, line = (l, x) => `<tr><td>${l}</td><td class="r">${x.trades || 0}</td><td class="r">${x.win_rate != null ? x.win_rate + "%" : "—"}</td><td class="r">${x.expectancy_r != null ? sgn(x.expectancy_r, 2) + " R" : "—"}</td><td class="r">${x.total_net_pnl != null ? sinr(x.total_net_pnl) : "—"}</td></tr>`;
-      sum = `<div class="panel"><h3>How your suggestions played out</h3><div class="scroll"><table class="compact"><thead><tr><th></th><th class="r">Finished</th><th class="r">Win rate</th><th class="r">Expectancy</th><th class="r">Net P&amp;L</th></tr></thead><tbody>${line("All suggestions", A)}${T.trades ? line("The ones you took", T) : ""}</tbody></table></div>
-<div class="hint">${S.outSummary.open_positions} still open (${sinr(S.outSummary.open_net_pnl)} so far)${S.outSummary.no_data ? ` · ${S.outSummary.no_data} could not be checked (no data)` : ""}. ${A.small_sample ? `Only ${A.trades || 0} finished: far too few to judge the rules.` : ""}</div></div>`;
+      const A = S.outSummary.all, T = S.outSummary.taken;
+      const line = (l, x, key) => { const open = !!S.sumOpen[key]; return `<tr class="logrow sumrow${open ? " open" : ""}" data-sum="${key}" tabindex="0" role="button" aria-expanded="${open}" title="Click for the breakdown"><td><span class="caret">${open ? "▾" : "▸"}</span> ${l}</td><td class="r">${x.trades || 0}</td><td class="r">${x.win_rate != null ? x.win_rate + "%" : "—"}</td><td class="r">${x.expectancy_r != null ? sgn(x.expectancy_r, 2) + " R" : "—"}</td><td class="r">${x.total_net_pnl != null ? sinr(x.total_net_pnl) : "—"}</td></tr>` +
+        (open ? `<tr class="logdetail"><td colspan="5">${summaryDetail(x)}</td></tr>` : ""); };
+      sum = `<div class="panel"><h3>How your suggestions played out</h3><div class="scroll"><table class="compact"><thead><tr><th></th><th class="r">Finished</th><th class="r">Win rate</th><th class="r">Expectancy</th><th class="r">Net P&amp;L</th></tr></thead><tbody>${line("All suggestions", A, "all")}${T.trades ? line("The ones you took", T, "taken") : ""}</tbody></table></div>
+<div class="hint">${S.outSummary.open_positions} still open (${sinr(S.outSummary.open_net_pnl)} so far)${S.outSummary.no_data ? ` · ${S.outSummary.no_data} could not be checked (no data)` : ""}. ${A.small_sample ? `Only ${A.trades || 0} finished: far too few to judge the rules.` : ""} Click a row for the breakdown.</div></div>`;
     }
-    el.innerHTML = `<div class="btns" style="margin:0 0 12px"><button class="small" id="fnoLogRefresh">Refresh outcomes</button><button class="small" id="fnoLogExport">Export JSON</button><button class="small" id="fnoLogImport">Import JSON…</button><input type="file" id="fnoLogFile" accept=".json" hidden /></div>
-<div class="status" id="fnoLogMsg"></div>${sum}<div class="panel" style="padding:8px 10px"><div class="scroll"><table class="compact"><thead><tr><th>Date</th><th>Stock</th><th>Structure</th><th class="r">Premium</th><th class="r">Target / stop</th><th>Status</th><th class="r">Net P&amp;L</th><th class="r">Held</th><th>Took</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>
-<div class="hint">Kept in this browser, not on the server. Clearing site data erases it: export a copy.</div>`;
+    el.innerHTML = `<div class="btns" style="margin:0 0 12px"><button class="small" id="fnoLogRefresh">Refresh outcomes</button><button class="small" id="fnoLogExpand">Expand all</button><button class="small" id="fnoLogCollapse">Collapse all</button><button class="small" id="fnoLogExport">Export JSON</button><button class="small" id="fnoLogImport">Import JSON…</button><input type="file" id="fnoLogFile" accept=".json" hidden /></div>
+<div class="status" id="fnoLogMsg"></div>${sum}<div class="panel" style="padding:8px 10px"><div class="scroll"><table class="compact logtable"><thead><tr><th></th><th>Date</th><th>Stock</th><th>Structure</th><th class="r">Premium</th><th class="r">Target / stop</th><th>Status</th><th class="r">Net P&amp;L</th><th class="r">Held</th><th>Took</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>
+<div class="hint">Click a row to open the full trade: legs and fills, the plan against the result, the daily profit and loss, why it was suggested, and the model's win probability against what happened. Kept in this browser, not on the server. Clearing site data erases it: export a copy.</div>`;
+    hookCharts(el);
     $("#fnoLogRefresh").addEventListener("click", refreshOutcomes);
     $("#fnoLogExport").addEventListener("click", exportLog);
     $("#fnoLogImport").addEventListener("click", () => $("#fnoLogFile").click());
     $("#fnoLogFile").addEventListener("change", ev => importLog(ev.target.files[0]));
+    $("#fnoLogExpand").addEventListener("click", () => { S.log.slice(-40).forEach(e => S.logOpen.add(e.id)); renderLog(); });
+    $("#fnoLogCollapse").addEventListener("click", () => { S.logOpen.clear(); S.sumOpen = {}; renderLog(); });
     el.querySelectorAll("[data-taken]").forEach(c => c.addEventListener("change", () => { const e = S.log.find(x => x.id === c.dataset.taken); if (e) { e.taken = c.checked; saveLog(); } }));
-    el.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => { S.log = S.log.filter(x => x.id !== b.dataset.rm); delete S.out[b.dataset.rm]; saveLog(); renderLog(); renderSug(); }));
+    el.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => { S.log = S.log.filter(x => x.id !== b.dataset.rm); delete S.out[b.dataset.rm]; S.logOpen.delete(b.dataset.rm); saveLog(); renderLog(); renderSug(); }));
+    // open and close a row in place: no re-render, so the table keeps its scroll position
+    const toggle = (tr, make, isOpen, setOpen, cols) => {
+      const open = !isOpen();
+      setOpen(open);
+      tr.classList.toggle("open", open); tr.setAttribute("aria-expanded", String(open));
+      const caret = tr.querySelector(".caret"); if (caret) caret.textContent = open ? "▾" : "▸";
+      const next = tr.nextElementSibling;
+      if (open) {
+        const d = document.createElement("tr"); d.className = "logdetail"; d.innerHTML = `<td colspan="${cols}">${make()}</td>`;
+        tr.after(d); hookCharts(d);
+      } else if (next && next.classList.contains("logdetail")) next.remove();
+    };
+    const wire = (tr, handler) => {
+      const go = ev => {
+        if (ev.type === "keydown" && ev.key !== "Enter" && ev.key !== " ") return;
+        if (ev.target.closest("input,button,a,label,summary,details,.chart")) return;
+        if (ev.type === "keydown") ev.preventDefault();
+        handler();
+      };
+      tr.addEventListener("click", go); tr.addEventListener("keydown", go);
+    };
+    el.querySelectorAll("tr[data-row]").forEach(tr => { const id = tr.dataset.row; wire(tr, () => toggle(tr, () => { const e = S.log.find(x => x.id === id); return e ? logDetail(e, S.out[id]) : ""; },
+      () => S.logOpen.has(id), v => { v ? S.logOpen.add(id) : S.logOpen.delete(id); }, NCOL)); });
+    el.querySelectorAll("tr[data-sum]").forEach(tr => { const k = tr.dataset.sum; wire(tr, () => toggle(tr, () => summaryDetail(S.outSummary[k]), () => !!S.sumOpen[k], v => { S.sumOpen[k] = v; }, 5)); });
   }
 
   function exportLog() {

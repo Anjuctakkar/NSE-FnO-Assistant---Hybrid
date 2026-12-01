@@ -3,6 +3,22 @@
 The version and its date are shown in the app header and returned by `/api/fno/status`. They live in `fno/version.py`; change both on every
 change with `python tools/bump_version.py patch|minor|major`.
 
+## 0.5.0 · 30 Nov 2026
+- **My log: click any row to see the whole trade.** Rows expand in place (no page reload, your scroll position stays), by mouse or Enter/Space, and open rows stay open
+  after *Refresh outcomes*. *Expand all* / *Collapse all* are in the toolbar. An expanded trade shows:
+  - the legs with entry price, **exit price and P&L per leg** (they add up to the gross P&L), units and lots;
+  - the outcome in words (how and when it ended, days held, gross, costs, net, risk units, stock at entry and now);
+  - the plan against the result: target, stop, invalidation and time exit, with a marker where the trade finished between stop and target;
+  - the **daily P&L path** against the target and stop (chart, plus a day-by-day table);
+  - what drove the P&L (delta, gamma, theta, vega, slippage), the risk and Greeks when suggested, the market when suggested (trend, ADX, RSI, IV rank, IV against
+    realised volatility), why it was suggested (reasons, score parts, warnings), and the model's win probability next to what happened.
+- The rows of *How your suggestions played out* expand too: win-rate and expectancy ranges, profit factor, drawdown, costs, results by structure, by how the trade ended and by
+  IV rank, what drove the P&L, and the model's predicted against realised win rate by bucket.
+- The outcome replay now also returns the exit prices, the entry and latest stock price and one [date, stock, mark P&L] per trading day replayed.
+- Entries saved by older versions (no win block, Greeks, reasons or regime) open without error.
+- New DOM test (`tests/ui_log_dom.js`): mounts the real `fno.js` in jsdom with real suggestions replayed by the real evaluation code and drives the log like a user. It runs when
+  jsdom is available (`npm install jsdom`, or set `FNO_JSDOM_PATH`) and skips itself otherwise.
+
 ## 0.4.0 · 29 Nov 2026
 - NEW: **Export the stored bhavcopy** (Settings, Export stored data). Three formats:
   - *Backup (.zip)*: the stored day files plus a manifest with the size and SHA-256 of every file. **Restore it with the existing Import file button**: a zip with that
