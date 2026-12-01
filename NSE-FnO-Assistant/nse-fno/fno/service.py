@@ -7,13 +7,13 @@ Data sources
     "bhavcopy"   real NSE F&O settlement prices from the BhavcopyStore (sync or import first).
     "synthetic"  Black-Scholes prices over a generated stock (DEMO, ALPHA, ...): shows the screens and checks the code,
                  says nothing about the market.
-    "breeze-live" hybrid: stored bhavcopy history (daily closes, one-year IV history) plus live Breeze price, daily candles and option
+    "breeze-live" / "kotak-live" hybrid: stored bhavcopy history (daily closes, one-year IV history) plus live broker price, daily candles and option
                   chain. With no stored bhavcopy for the stock it falls back to live-only 5-minute data (and says so).
-    live_quote   ICICI Breeze cash-market LTP, displayed separately from bhavcopy suggestions.
+    live_quote   cash-market LTP from the selected broker, displayed separately from bhavcopy suggestions.
 
 For bhavcopy mode, cash-market bars (OHLC) come from bars passed in (the dashboard supplies its adjusted history),
 a SYMBOL.csv in bars_dir, or, failing both, the underlying close recorded in the bhavcopy itself. That last fallback
-has no intraday high/low, so ATR and swing levels are close-to-close: a response says so when it applies. Breeze-live
+has no intraday high/low, so ATR and swing levels are close-to-close: a response says so when it applies. Broker-live
 instead uses only the Breeze 5-minute history it fetches for that request.
 """
 from __future__ import annotations
@@ -40,6 +40,7 @@ from . import probability as prob
 from .expiry import default_lot_size, monthly_expiries
 from .models import Structure, Suggestion
 from .breeze_market import GLOBAL_LIMITER, BreezeMarketClient, MarketDataError
+from .kotak_market import KotakMarketClient
 from . import bhavcopy_export, live_scan
 from .scanner import ScanConfig, market_context, scan as market_scan
 from .selector import suggest
@@ -78,12 +79,13 @@ class Context:
     _breeze_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _cal_cache: dict = field(default_factory=dict, repr=False)
     _live: live_scan.LiveScanManager = field(default_factory=live_scan.LiveScanManager, repr=False)
-    daily_cache: dict = field(default_factory=dict, repr=False)      # (symbol, day) -> completed daily candles from Breeze, fetched once a day
+    daily_cache: dict = field(default_factory=dict, repr=False)      # (symbol, day, provider) -> completed daily candles, fetched once a day
     breeze_codes: dict = field(default_factory=dict, repr=False)      # NSE symbol -> Breeze stock code, shared by every scan in this process
+    kotak_codes: dict = field(default_factory=dict, repr=False)       # NSE symbol -> Kotak instrument token, shared by every scan
 
     def calibration_path(self, source: str) -> Path:
         # one file per data source: synthetic outcomes must never tune the probabilities shown for real bhavcopy or live data
-        return self.data_dir / f"calibration-{'bhavcopy' if source == 'breeze-live' else source}.json"
+        return self.data_dir / f"calibration-{'bhavcopy' if _is_live_source(source) else source}.json"
 
     def calibration(self, source: str) -> "prob.Calibration":
         path = self.calibration_path(source)
@@ -141,9 +143,17 @@ def _sym(req: dict[str, Any]) -> str:
 
 def _source(req: dict[str, Any]) -> str:
     s = str(req.get("source", "bhavcopy")).strip().lower()
-    if s not in ("bhavcopy", "synthetic", "breeze-live"):
-        raise ServiceError("source must be 'bhavcopy', 'synthetic' or 'breeze-live'.")
+    if s not in ("bhavcopy", "synthetic", "breeze-live", "kotak-live"):
+        raise ServiceError("source must be 'bhavcopy', 'synthetic', 'breeze-live' or 'kotak-live'.")
     return s
+
+
+def _is_live_source(source: str) -> bool:
+    return source in ("breeze-live", "kotak-live")
+
+
+def _provider_name(source: str) -> str:
+    return "Kotak Neo" if source == "kotak-live" else "ICICI Breeze"
 
 
 def strategy_config(req: dict[str, Any]) -> StrategyConfig:
@@ -270,22 +280,25 @@ def _hybrid_base(ctx: Context, symbol: str) -> Optional[live_scan.HistoryBase]:
     return live_scan.HistoryBase(list(prov.atm_iv_history(symbol, dates[-1], 252)), bars, None)
 
 
-def breeze_live_provider(ctx: Context, req: dict[str, Any], symbol: str, expiry: dt.date) -> tuple[StaticProvider, list[dict[str, Any]], list[str]]:
+def live_market_provider(ctx: Context, req: dict[str, Any], symbol: str, expiry: dt.date) -> tuple[StaticProvider, list[dict[str, Any]], list[str]]:
     asof = _india_now().date()
+    source = _source(req)
+    provider = _provider_name(source)
+    client_factory = _kotak_client_from_request if source == "kotak-live" else _breeze_client_from_request
     base = _hybrid_base(ctx, symbol)
     if base is not None:                                            # hybrid: stored daily history + live price, chain and daily candles
         try:
-            market = _breeze_client_from_request(req)
+            market = client_factory(req)
             if hasattr(market, "get_daily_bars"):
                 prov, bars, quote, chain, extra = live_scan.hybrid_inputs(ctx, market, symbol, asof, expiry, base, live_scan.LiveScanConfig(),
                                                                           sys.modules[__name__])
-                return prov, bars, live_scan.hybrid_notes(base, quote) + extra
+                return prov, bars, live_scan.hybrid_notes(base, quote, provider) + extra
         except MarketDataError as exc:
             raise UpstreamServiceError(str(exc)) from exc
     from_date, to_date = _breeze_history_range()
     expiry_arg = _breeze_expiry(expiry)
     try:
-        market = _breeze_client_from_request(req)
+        market = client_factory(req)
         quote = market.get_stock_quote(symbol)
         spot = quote["ltp"]
         bars = _intraday_bars(market.get_intraday_bars(symbol, from_date, to_date, BREEZE_INTERVAL))
@@ -294,24 +307,26 @@ def breeze_live_provider(ctx: Context, req: dict[str, Any], symbol: str, expiry:
         raise UpstreamServiceError(str(exc)) from exc
     if not bars:
         raise UpstreamServiceError(
-            f"Breeze returned no 5-minute cash candles for {symbol} in the last {BREEZE_HISTORY_DAYS} days. "
+            f"{provider} returned no 5-minute cash candles for {symbol} in the last {BREEZE_HISTORY_DAYS} days. "
             "No strategy was generated and bhavcopy data was not used."
         )
     lot_size, estimated_lot = _live_lot_size(ctx, symbol, spot, chain_records)
     chain = chain_from_records(symbol, asof, spot, expiry, chain_records, lot_size, ctx.mkt)
     if not chain.quotes:
-        raise UpstreamServiceError(f"Breeze returned no usable {symbol} option quotes for expiry {expiry}.")
+        raise UpstreamServiceError(f"{provider} returned no usable {symbol} option quotes for expiry {expiry}.")
     notes = [
-        "Strategy inputs use the current Breeze cash quote and option chain plus Breeze 5-minute cash candles; bhavcopy is not used.",
+        f"Strategy inputs use the current {provider} cash quote and option chain plus {provider} 5-minute cash candles; bhavcopy is not used.",
         "SMA, RSI, MACD, ATR and realised volatility are calculated on 5-minute candles (indicator periods are candles, not days).",
         "Realised volatility is annualised using 75 five-minute candles per regular session; overnight gaps are excluded.",
-        "IV rank uses IV derived from historical 5-minute candles for the current ATM strike and expiry, limited to history Breeze returns; it is not a one-year daily IV rank.",
+        f"IV rank uses IV derived from historical 5-minute candles for the current ATM strike and expiry, limited to history {provider} returns; it is not a one-year daily IV rank.",
         "Open interest and volume are the current option-chain snapshot, not historical buildup data.",
     ]
+    if source == "kotak-live":
+        notes.append("Kotak Neo five-minute history is limited to 30 days.")
     if quote.get("timestamp"):
-        notes.append(f"Breeze cash-quote timestamp: {quote['timestamp']}.")
+        notes.append(f"{provider} cash-quote timestamp: {quote['timestamp']}.")
     if estimated_lot:
-        notes.append(f"Breeze did not provide a lot size for {symbol}; sizing uses an estimate of {lot_size} units. Verify the current NSE lot size.")
+        notes.append(f"{provider} did not provide a lot size for {symbol}; sizing uses an estimate of {lot_size} units. Verify the current NSE lot size.")
     iv_history: list[float] = []
     if len(bars) >= 60:
         options: dict[str, list[dict[str, Any]]] = {}
@@ -322,17 +337,22 @@ def breeze_live_provider(ctx: Context, req: dict[str, Any], symbol: str, expiry:
             except MarketDataError as exc:
                 if "checksum" in str(exc).casefold():
                     raise UpstreamServiceError(str(exc)) from exc
-                notes.append(f"Breeze {right}-option IV history unavailable: {exc}")
+                notes.append(f"{provider} {right}-option IV history unavailable: {exc}")
                 options[right] = []
         iv_history = _option_iv_history(ctx, expiry, chain.atm_strike(), bars, options)
     else:
-        notes.append(f"Breeze returned {len(bars)} 5-minute candles; at least 60 are needed before IV history is requested.")
+        notes.append(f"{provider} returned {len(bars)} 5-minute candles; at least 60 are needed before IV history is requested.")
     if not iv_history:
         notes.append("No aligned historical ATM option prices were available to derive IV history; IV rank is unknown.")
-    provider = StaticProvider(symbol, bars, {expiry: chain}, iv_history,
-                              periods_per_year=BREEZE_BAR_PERIODS_PER_YEAR, snapshot_asof=asof)
-    provider.name = "breeze-live"
-    return provider, bars, notes
+    data_provider = StaticProvider(symbol, bars, {expiry: chain}, iv_history,
+                                   periods_per_year=BREEZE_BAR_PERIODS_PER_YEAR, snapshot_asof=asof)
+    data_provider.name = source
+    return data_provider, bars, notes
+
+
+def breeze_live_provider(ctx: Context, req: dict[str, Any], symbol: str, expiry: dt.date) -> tuple[StaticProvider, list[dict[str, Any]], list[str]]:
+    """Compatibility wrapper for callers that explicitly request Breeze."""
+    return live_market_provider(ctx, {**req, "source": "breeze-live"}, symbol, expiry)
 
 
 def demo_bars(symbol: str) -> list[dict[str, Any]]:
@@ -358,8 +378,8 @@ def _load_csv_bars(ctx: Context, symbol: str) -> Optional[list[dict[str, Any]]]:
 def get_provider(ctx: Context, source: str, symbol: str, bars: Optional[list[dict[str, Any]]], iv_scale: float = 1.0):
     """(provider, bars, notes). notes are caveats the UI must show next to any result built on this data."""
     notes: list[str] = []
-    if source == "breeze-live":
-        raise ServiceError("Breeze-live strategies require a current request; historical and scan paths cannot use this source.")
+    if _is_live_source(source):
+        raise ServiceError("Live broker strategies require a current request; historical paths cannot use this source.")
     if source == "synthetic":
         if symbol not in DEMO_SYMBOLS:
             raise ServiceError(f"Synthetic mode only has {', '.join(DEMO_SYMBOLS)}.")
@@ -503,6 +523,14 @@ def status(ctx: Context) -> dict[str, Any]:
 
 def live_quote(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
     symbol = _sym(req)
+    provider = str(req.get("provider") or ("kotak" if req.get("source") == "kotak-live" else "breeze")).strip().lower()
+    if provider == "kotak":
+        try:
+            return jsonable(_kotak_client_from_request(req).get_stock_quote(symbol))
+        except MarketDataError as exc:
+            raise UpstreamServiceError(str(exc)) from exc
+    if provider != "breeze":
+        raise ServiceError("provider must be 'breeze' or 'kotak'.")
     session_token = req.get("session_token")
     if session_token is not None:
         if not isinstance(session_token, str):
@@ -549,6 +577,18 @@ def _breeze_client_from_request(req: dict[str, Any]) -> BreezeMarketClient:
     return BreezeMarketClient(values["api_key"], values["api_secret"], values["session_token"])
 
 
+def _kotak_client_from_request(req: dict[str, Any]) -> KotakMarketClient:
+    value = req.get("consumer_key", "")
+    if not isinstance(value, str):
+        raise ServiceError("Kotak Neo consumer key must be text.")
+    consumer_key = value.strip()
+    if len(consumer_key) > 1024:
+        raise ServiceError("Kotak Neo consumer key is too long.")
+    if not consumer_key:
+        return KotakMarketClient.from_env()
+    return KotakMarketClient(consumer_key)
+
+
 def test_breeze_connection(req: dict[str, Any]) -> dict[str, Any]:
     """Check the credentials with one read-only quote. With a `symbol`, also walk the steps hybrid mode takes for that symbol (session,
     symbol mapping, cash quote, daily candles, option chain) and report each, with Breeze's own redacted message for the step that fails.
@@ -572,6 +612,27 @@ def test_breeze_connection(req: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def test_kotak_connection(req: dict[str, Any]) -> dict[str, Any]:
+    """Verify a read-only Kotak quote, optionally checking symbol history and the current option chain."""
+    try:
+        market = _kotak_client_from_request(req)
+        market.test_connection()
+    except MarketDataError as exc:
+        raise UpstreamServiceError(str(exc)) from exc
+    out: dict[str, Any] = {"ok": True, "message": "Connected to Kotak Neo."}
+    if str(req.get("symbol") or "").strip():
+        symbol = _sym(req)
+        now = _india_now().date()
+        start = now - dt.timedelta(days=30)
+        expiry = next((e for e in monthly_expiries(now, 12, MarketConfig()) if 12 <= (e - now).days <= 45), None)
+        steps = market.diagnose(symbol, start.isoformat(), now.isoformat(), expiry.isoformat() if expiry else None)
+        ok = all(step["ok"] for step in steps)
+        out.update(symbol=symbol, steps=steps, symbol_ok=ok,
+                   message=("Connected to Kotak Neo, and every step worked for " + symbol + "." if ok else
+                            "Connected to Kotak Neo, but " + symbol + " failed at: " + next(step["step"] for step in steps if not step["ok"]) + "."))
+    return out
+
+
 def run_chat(req: dict[str, Any]) -> dict[str, str]:
     from .chat import ChatError, run
 
@@ -589,7 +650,7 @@ def list_symbols(ctx: Context, source: str) -> dict[str, Any]:
 def list_expiries(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
     source = _source(req)
     symbol = str(req.get("symbol", "")).strip().upper()
-    if source == "breeze-live":
+    if _is_live_source(source):
         if symbol:
             symbol = _sym({"symbol": symbol})
         asof = _india_now().date()
@@ -622,10 +683,11 @@ def list_expiries(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
 
 
 def history_issue(ctx: Context, symbol: str, source: str, have: int, need: int, title: Optional[str] = None, file_hint: bool = True) -> dict[str, Any]:
-    if source == "breeze-live":
+    if _is_live_source(source):
+        provider = _provider_name(source)
         return {"code": "insufficient_history", "title": title or f"Not enough 5-minute history for {symbol}",
                 "have": have, "need": need, "unit": "5-minute candles", "recommended": need, "fix": None,
-                "detail": f"Breeze returned {have} usable 5-minute candles for {symbol}; the trend rules need at least {need}. "
+                "detail": f"{provider} returned {have} usable 5-minute candles for {symbol}; the trend rules need at least {need}. "
                           "No bhavcopy or EOD fallback was used."}
     stored = len(ctx.store.dates()) if source == "bhavcopy" else None
     where = f"Only {have} trading days of prices were available for {symbol}" + (f" ({stored} days of bhavcopy are stored)." if stored is not None else ".")
@@ -653,8 +715,8 @@ def data_issue(ctx: Context, res, symbol: str, source: str, asof: dt.date) -> Op
 
 def _live_fallback(ctx: Context, req: dict[str, Any], symbol: str, reason: str,
                    bars: Optional[list[dict[str, Any]]]) -> Optional[dict[str, Any]]:
-    """Hybrid mode degrades instead of failing when Breeze cannot serve THIS request: the suggestion is built from the stored end-of-day
-    bhavcopy and says so loudly, with Breeze's reason. No fallback when the problem is authentication or the daily call limit (the user must
+    """Hybrid mode degrades instead of failing when the selected broker cannot serve THIS request: the suggestion is built from the stored end-of-day
+    bhavcopy and says so loudly, with the broker's reason. No fallback when the problem is authentication or the daily call limit (the user must
     fix those, and an end-of-day answer would hide that), nor when nothing is stored for the symbol."""
     if live_scan._fatal(ValueError(reason)) or _hybrid_base(ctx, symbol) is None:
         return None
@@ -663,11 +725,13 @@ def _live_fallback(ctx: Context, req: dict[str, Any], symbol: str, reason: str,
     except ServiceError:
         return None
     day = out.get("asof")
-    out["live_fallback"] = {"reason": reason, "requested_source": "breeze-live"}
+    source = _source(req)
+    provider = _provider_name(source)
+    out["live_fallback"] = {"reason": reason, "requested_source": source}
     out["data_notes"] = [f"LIVE DATA UNAVAILABLE for {symbol}: {reason} This is an END-OF-DAY suggestion from the {day} bhavcopy, not a live one. "
                          "Prices and option quotes may be hours or days old. Use Settings, Test connection with this symbol to see which step failed."] + list(out.get("data_notes") or [])
     for s in out.get("suggestions", []):
-        s["warnings"] = [f"End-of-day data ({day}): live Breeze was unavailable. Check live prices before trading."] + list(s.get("warnings") or [])
+        s["warnings"] = [f"End-of-day data ({day}): live {provider} was unavailable. Check live prices before trading."] + list(s.get("warnings") or [])
     return out
 
 
@@ -676,17 +740,17 @@ def run_suggest(ctx: Context, req: dict[str, Any], bars: Optional[list[dict[str,
     iv_scale = _f(req, "iv_scale", 1.0, 0.5, 2.0)
     cfg = strategy_config(req)
     selected_expiry = _parse_day(req.get("expiry"), "expiry")
-    if source == "breeze-live":
+    if _is_live_source(source):
         if req.get("asof"):
-            raise ServiceError("The Breeze-live source always uses the current session; remove the historical as-of date.")
+            raise ServiceError("Live broker sources always use the current session; remove the historical as-of date.")
         asof = _india_now().date()
         if selected_expiry is None:
             selected_expiry = next((expiry for expiry in monthly_expiries(asof, 12, ctx.mkt)
                                     if cfg.min_dte <= (expiry - asof).days <= cfg.max_dte), None)
         if selected_expiry is None or selected_expiry <= asof:
-            raise ServiceError("Select an upcoming Breeze option expiry.")
+            raise ServiceError(f"Select an upcoming {_provider_name(source)} option expiry.")
         try:
-            prov, bars, notes = breeze_live_provider(ctx, req, symbol, selected_expiry)
+            prov, bars, notes = live_market_provider(ctx, req, symbol, selected_expiry)
         except UpstreamServiceError as exc:
             fallback = _live_fallback(ctx, req, symbol, str(exc), bars)
             if fallback is None:
@@ -732,8 +796,8 @@ TRADE_FIELDS = ("strategy", "entry_date", "exit_date", "exit_reason", "lots", "d
 
 def run_backtest_req(ctx: Context, req: dict[str, Any], bars: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     symbol, source = _sym(req), _source(req)
-    if source == "breeze-live":
-        raise ServiceError("Backtests require historical option-chain snapshots; Breeze-live is available for current single-stock ideas only.")
+    if _is_live_source(source):
+        raise ServiceError("Backtests require historical option-chain snapshots; Breeze-live and Kotak-live are for current ideas only.")
     iv_scale = _f(req, "iv_scale", 1.0, 0.5, 2.0)
     prov, bars, notes = get_provider(ctx, source, symbol, bars, iv_scale)
     if len(bars) < MIN_HISTORY_DAYS + 20:                      # 60 days warm the indicators; a backtest needs room after that
@@ -767,7 +831,7 @@ def run_calibrate(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
     points are keyed by symbol, entry date and strategy through the model probability, so re-running replaces nothing - use reset
     when re-running over the same history)."""
     source = _source(req)
-    if source == "breeze-live":
+    if _is_live_source(source):
         raise ServiceError("Calibration uses backtests, which need historical chains: choose bhavcopy or synthetic.")
     symbols = req.get("symbols") or ([_sym(req)] if req.get("symbol") else (DEMO_SYMBOLS if source == "synthetic" else []))
     if not isinstance(symbols, list) or not symbols:
@@ -952,8 +1016,8 @@ def run_scan(ctx: Context, req: dict[str, Any], bars: Optional[list[dict[str, An
     """Suggest trades across the whole market. No stock is needed: every F&O stock is shortlisted from the summary index, and the
     shortlist gets the full Greeks and open-interest evaluation."""
     source = _source(req)
-    if source == "breeze-live":
-        raise ServiceError("Breeze-live supports one stock at a time; use Suggest trades instead of a whole-market scan.")
+    if _is_live_source(source):
+        raise ServiceError("Breeze-live and Kotak-live use the dedicated live-scan endpoint.")
     cfg = strategy_config(req)
     top_n = int(_f(req, "top_n", 10, 1, 25))
     if source == "synthetic":
@@ -1045,11 +1109,20 @@ def _scan_demo(ctx: Context, req: dict[str, Any], cfg: StrategyConfig, top_n: in
 
 # ---------------------------------------------------------------- whole-market live scan (background job)
 def live_scan_start(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
-    """Start a whole-market scan on live Breeze data. Returns at once with a job id; poll live_scan_status. Only one scan runs at a
-    time: asking while one is running returns that job (started=false) instead of spending the Breeze allowance twice."""
+    """Start a whole-market scan on live broker data. Returns at once with a job id; poll live_scan_status."""
     cfg_check = strategy_config(req)
     del cfg_check
-    client = _breeze_client_from_request(req)
+    source = str(req.get("source") or "breeze-live").strip().lower()
+    if source not in ("breeze-live", "kotak-live"):
+        raise ServiceError("The live scan requires source 'breeze-live' or 'kotak-live'.")
+    try:
+        client = _kotak_client_from_request(req) if source == "kotak-live" else _breeze_client_from_request(req)
+    except MarketDataError as exc:
+        raise UpstreamServiceError(str(exc)) from exc
+    if source == "kotak-live":
+        client._stock_codes = ctx.kotak_codes
+    else:
+        client._stock_codes = ctx.breeze_codes
     symbols = req.get("symbols")
     if symbols is not None and (not isinstance(symbols, list) or len(symbols) > 60):
         raise ServiceError("symbols must be a list of at most 60 symbols.")
@@ -1059,7 +1132,7 @@ def live_scan_start(ctx: Context, req: dict[str, Any]) -> dict[str, Any]:
         if req.get(key) is not None:
             _f(req, key, 0, 1, 1000)
     snapshot = dict(req)
-    for secret in ("api_key", "api_secret", "session_token"):
+    for secret in ("api_key", "api_secret", "session_token", "consumer_key"):
         snapshot.pop(secret, None)                                  # the job keeps the client, never a copy of the credentials
 
     def work(job: live_scan.LiveScanJob) -> dict[str, Any]:

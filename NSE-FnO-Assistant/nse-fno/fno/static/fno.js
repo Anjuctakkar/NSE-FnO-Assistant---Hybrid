@@ -295,7 +295,10 @@
 
   /* ------------------------------------------------------------------ state */
   const API = (root.FNO_API || "") + "/api/fno";
-  const S = { mode: "market", view: "scan", scan: null, filter: { bias: "all", kind: "all" }, open: {}, source: "bhavcopy", status: null, symbols: [], tab: "sug", sug: null, bt: null, log: [], out: {}, outSummary: null, scope: "local", host: null, liveQuote: null, breezeConnection: "not tested", chat: [], chatMode: "app-only" };
+  const S = { mode: "market", view: "scan", scan: null, filter: { bias: "all", kind: "all" }, open: {}, source: "bhavcopy", status: null, symbols: [], tab: "sug", sug: null, bt: null, log: [], out: {}, outSummary: null, scope: "local", host: null, liveQuote: null, breezeConnection: "not tested", kotakConnection: "not tested", chat: [], chatMode: "app-only" };
+  const LIVE_SOURCES = new Set(["breeze-live", "kotak-live"]);
+  const isLiveSource = source => LIVE_SOURCES.has(source || S.source);
+  const providerName = source => source === "kotak-live" ? "Kotak Neo" : "ICICI Breeze";
   const $ = sel => S.host.querySelector(sel);
   const val = sel => { const e = $(sel); return e ? e.value : ""; };
 
@@ -327,7 +330,7 @@
 <aside class="fno-side">
   <div class="fno-sec"><h2>Data</h2>
     <label class="first" for="fnoSource">Market data</label>
-    <select id="fnoSource"><option value="bhavcopy">NSE F&amp;O bhavcopy (EOD)</option><option value="breeze-live">Hybrid: live Breeze + bhavcopy EOD</option><option value="synthetic">Synthetic demo (not real)</option></select>
+    <select id="fnoSource"><option value="bhavcopy">NSE F&amp;O bhavcopy (EOD)</option><option value="breeze-live">Hybrid: live Breeze + bhavcopy EOD</option><option value="kotak-live">Hybrid: live Kotak Neo + bhavcopy EOD</option><option value="synthetic">Synthetic demo (not real)</option></select>
     <div class="hint" id="fnoStatus">Loading…</div>
     <div class="hint" id="fnoDateInfo"></div>
     <div id="fnoDataReal"><label for="fnoHist">History to download</label>
@@ -361,7 +364,7 @@
     <div id="fnoSymWrap" style="display:none"><label for="fnoSym">NSE symbol</label>
       <input type="text" id="fnoSym" list="fnoSyms" placeholder="e.g. TCS" autocomplete="off" spellcheck="false" /><datalist id="fnoSyms"></datalist>
       <div class="btns"><button id="fnoLiveRefresh" class="small" type="button">Refresh live quote</button></div>
-      <div class="hint" id="fnoLiveQuote">ICICI Breeze quote is fetched on demand. Configure credentials in Settings or use server environment credentials. In Breeze-live mode, strategy inputs use live data only.</div></div>
+      <div class="hint" id="fnoLiveQuote">Live broker quotes are fetched on demand. Configure a provider in Settings or use server environment credentials.</div></div>
     <div id="fnoAsofWrap"><label for="fnoAsof">As of</label>
       <select id="fnoAsof"><option value="">Latest day</option></select></div>
     <div id="fnoExpiryWrap"><label for="fnoExpiry">Option expiry</label>
@@ -405,6 +408,21 @@
       <div class="status" id="fnoBreezeTestStatus" role="status" aria-live="polite"></div>
       <p class="hint">For live quotes, the credentials entered here are used while this page remains open. The optional Breeze SDK must be installed on the server.</p>
     </div>
+    <div class="panel" style="max-width:620px;margin-top:16px">
+      <h2>Kotak Neo connection</h2>
+      <p class="hint">Enter your Kotak Neo Trade API consumer key, then test a read-only live quote. Market-data requests use the consumer key only; Kotak’s official quote, option-chain, and historical-candle endpoints do not require a TOTP login. The key is sent to this F&amp;O server for requests and is not saved by this page. Leave it blank to use KOTAK_NEO_CONSUMER_KEY from the server environment.</p>
+      <label for="fnoKotakConsumerKey">Consumer key</label>
+      <input type="password" id="fnoKotakConsumerKey" autocomplete="new-password" spellcheck="false" />
+      <div class="btns"><button id="fnoKotakTest" type="button">Test connection</button></div>
+      <div class="hint">Enter a symbol in the Symbol box first to also test its quote, daily candles, and current option chain.</div>
+      <div class="status" id="fnoKotakTestStatus" role="status" aria-live="polite"></div>
+      <p class="hint">The Kotak Neo SDK must be installed on the server. Kotak live strategies use recent intraday history; its daily-candle API returns at most 180 days.</p>
+    </div>
+    <div class="panel" style="max-width:620px;margin-top:16px">
+      <h2>On-demand quote provider</h2>
+      <label for="fnoQuoteProvider">Provider for Refresh live quote</label>
+      <select id="fnoQuoteProvider"><option value="breeze">ICICI Breeze</option><option value="kotak">Kotak Neo</option></select>
+    </div>
   </div>
   </main>
   <button class="fno-chat-toggle" id="fnoChatToggle" type="button" aria-label="Ask the F&amp;O assistant" aria-expanded="false">
@@ -440,11 +458,12 @@
     const shellVer = document.getElementById("shellVersion");           // the page header, when the host page has one
     if (shellVer && appVersion) shellVer.textContent = `Version ${appVersion}`;
     const real = S.source === "bhavcopy";
-    const live = S.source === "breeze-live";
+    const live = isLiveSource();
+    const provider = providerName(S.source);
     const currentDate = S.status && S.status.current_date;
     const bhavcopyDate = S.status && S.status.ltp_date;
     $("#fnoDateInfo").textContent = live
-      ? `Hybrid: stored bhavcopy gives the daily history and one-year IV history; Breeze gives today's price, daily candles and the live option chain.${S.status && S.status.market_session ? ` NSE session ${S.status.market_session.open ? "is open" : "is closed"} (${S.status.market_session.ist} IST; holidays are not known).` : ""}`
+      ? `Hybrid: stored bhavcopy gives the daily history and one-year IV history; ${provider} gives today's price, daily candles and the live option chain.${S.status && S.status.market_session ? ` NSE session ${S.status.market_session.open ? "is open" : "is closed"} (${S.status.market_session.ist} IST; holidays are not known).` : ""}`
       : `Current date: ${currentDate ? fdate(currentDate) : "—"} · Latest bhavcopy settlement date: ${real ? (bhavcopyDate ? fdate(bhavcopyDate) : "not available") : "not applicable in synthetic mode"}`;
     $("#fnoDataReal").style.display = real ? "" : "none";
     $("#fnoIvWrap").style.display = S.source === "synthetic" ? "" : "none";
@@ -454,14 +473,17 @@
     if (ew) { ew.hidden = !(b && b.days); if (b && b.days) { for (const id of ["#fnoExpFrom", "#fnoExpTo"]) { $(id).min = b.first; $(id).max = b.last; } } }
     $("#fnoLiveScanWrap").style.display = live && S.mode === "market" ? "" : "none";
     $("#fnoAutoWrap").style.display = live ? "" : "none";
+    $("#fnoLiveWs").parentElement.hidden = S.source !== "breeze-live";
+    if (live) $("#fnoAutoMsg").textContent = "Re-pulls the stocks on screen every 5 minutes (single stock) or 10 minutes (market ideas). Pauses when the market is closed or the tab is hidden.";
     if (!live) { stopAuto(); $("#fnoAutoLive").checked = false; }
     const bb = S.status && S.status.breeze_budget;
-    if (live && bb) $("#fnoLiveBudget").textContent = `Breeze calls today: ${bb.used_today} used, ${bb.remaining_today} left of ${bb.per_day} (about ${bb.per_minute} a minute). "Top most-traded" prices only the busiest F&O stocks (about 4 calls each in all, around 2 minutes for 30). "Whole market" prices every eligible stock first: by websocket in market hours (almost no calls), otherwise 1 call each.`;
+    if (live && S.source === "breeze-live" && bb) $("#fnoLiveBudget").textContent = `Breeze calls today: ${bb.used_today} used, ${bb.remaining_today} left of ${bb.per_day} (about ${bb.per_minute} a minute). "Top most-traded" prices only the busiest F&O stocks (about 4 calls each in all, around 2 minutes for 30). "Whole market" prices every eligible stock first: by websocket in market hours (almost no calls), otherwise 1 call each.`;
+    if (live && S.source === "kotak-live") $("#fnoLiveBudget").textContent = "Kotak Neo live scan uses REST market-data requests, paced below its documented 25 requests/second quote limit. The SDK's scrip master is cached locally; a full evaluation uses daily candles, an option chain, bid/ask quotes and recent option candles.";
     S.host.querySelector('[data-t="bt"]').hidden = live;
     $("#fnoRunBt").style.display = live || S.mode !== "one" ? "none" : "";
     $("#fnoFut").disabled = live;
     if (live) { $("#fnoFut").checked = false; }
-    if (live) { el.textContent = (b && b.days ? `Bhavcopy EOD base: ${b.days} days stored. ` : "No bhavcopy stored: live-only data, IV rank unknown. ") + "Breeze supplies the live layer."; }
+    if (live) { el.textContent = (b && b.days ? `Bhavcopy EOD base: ${b.days} days stored. ` : "No bhavcopy stored: live-only data, IV rank unknown. ") + `${provider} supplies the live layer.`; }
     else if (!real) { el.textContent = "Generated stocks (DEMO, ALPHA, BRAVO, CHARLIE) with Black-Scholes option prices. For trying the screens only."; }
     else if (!b || !b.days) { el.innerHTML = `<span class="warn">No bhavcopy stored yet.</span> Pick how much history to download and press Sync, or Import a file you saved from nseindia.com.`; }
     else {
@@ -487,7 +509,7 @@
     $("#fnoSyms").innerHTML = S.symbols.map(s => `<option value="${esc(s)}"></option>`).join("");
     const inp = $("#fnoSym");
     if (!inp.value || (S.symbols.length && !S.symbols.includes(inp.value.toUpperCase()) && S.source === "synthetic")
-        || (S.source === "breeze-live" && ["DEMO", "ALPHA", "BRAVO", "CHARLIE"].includes(inp.value.toUpperCase()))) {
+        || (isLiveSource() && ["DEMO", "ALPHA", "BRAVO", "CHARLIE"].includes(inp.value.toUpperCase()))) {
       inp.value = S.symbols.includes("TCS") ? "TCS" : (S.source === "synthetic" ? (S.symbols[0] || "") : "");
     }
     $("#fnoVol").value = S.source === "bhavcopy" ? ($("#fnoVol").value || 10) : 0;
@@ -497,15 +519,18 @@
   async function refreshLiveQuote() {
     const symbol = val("#fnoSym").trim().toUpperCase(), button = $("#fnoLiveRefresh"), output = $("#fnoLiveQuote");
     if (!symbol) { output.textContent = "Enter an NSE symbol first."; return; }
+    const sourceProvider = S.source === "kotak-live" ? "kotak" : S.source === "breeze-live" ? "breeze" : "";
+    const provider = sourceProvider || val("#fnoQuoteProvider");
     button.disabled = true;
-    output.textContent = `Fetching the ICICI Breeze live quote for ${symbol}…`;
+    output.textContent = `Fetching the ${provider === "kotak" ? "Kotak Neo" : "ICICI Breeze"} live quote for ${symbol}…`;
     try {
-      const q = await post("/live/quote", Object.assign({ symbol }, breezeCredentials()));
+      const credentials = provider === "kotak" ? kotakCredentials() : breezeCredentials();
+      const q = await post("/live/quote", Object.assign({ symbol, provider }, credentials));
       S.liveQuote = { symbol: q.symbol, ltp: q.ltp, change: q.change, change_pct: q.change_pct, timestamp: q.timestamp };
       const change = fin(q.change) ? ` · change ${sgn(q.change, 2)} (${sgn(q.change_pct, 2)}%)` : "";
       const range = ` · O ${inr(q.open, 2)} / H ${inr(q.high, 2)} / L ${inr(q.low, 2)}`;
-      const strategySource = S.source === "breeze-live" ? "Strategy uses Breeze 5-minute data." : "Quote only; strategy inputs remain based on the selected source.";
-      output.textContent = `${q.symbol} (${q.provider || "ICICI Breeze"}) · LTP ${inr(q.ltp, 2)}${change}${range} · Breeze timestamp ${q.timestamp || "unavailable"}. ${strategySource}`;
+      const strategySource = isLiveSource() ? `Strategy uses ${providerName(S.source)} live data.` : "Quote only; strategy inputs remain based on the selected source.";
+      output.textContent = `${q.symbol} (${q.provider || providerName(provider === "kotak" ? "kotak-live" : "breeze-live")}) · LTP ${inr(q.ltp, 2)}${change}${range} · timestamp ${q.timestamp || "unavailable"}. ${strategySource}`;
     } catch (e) {
       output.textContent = `Live quote unavailable: ${e.message}`;
     } finally { button.disabled = false; }
@@ -517,6 +542,10 @@
       api_secret: val("#fnoBreezeApiSecret").trim(),
       session_token: val("#fnoBreezeSessionToken").trim()
     };
+  }
+
+  function kotakCredentials() {
+    return { consumer_key: val("#fnoKotakConsumerKey").trim() };
   }
 
   async function testBreezeConnection() {
@@ -537,6 +566,29 @@
       }
     } catch (e) {
       S.breezeConnection = "failed";
+      status.textContent = `Connection failed: ${e.message}`;
+      status.className = "status err";
+    } finally { button.disabled = false; }
+  }
+
+  async function testKotakConnection() {
+    const button = $("#fnoKotakTest"), status = $("#fnoKotakTestStatus");
+    button.disabled = true;
+    status.className = "status";
+    status.textContent = "Testing the Kotak Neo connection…";
+    try {
+      const sym = val("#fnoSym").trim().toUpperCase();
+      const result = await post("/kotak/test", Object.assign(kotakCredentials(), sym ? { symbol: sym } : {}));
+      S.kotakConnection = "connected";
+      status.textContent = result.message || "Connected to Kotak Neo.";
+      status.className = result.symbol_ok === false ? "status err" : "status pos";
+      if (result.steps) {
+        const ul = document.createElement("ul"); ul.className = "why";
+        result.steps.forEach(st => { const li = document.createElement("li"); li.textContent = `${st.ok ? "OK" : "FAILED"} · ${st.step}: ${st.detail}`; if (!st.ok) li.style.color = "#b3261e"; ul.appendChild(li); });
+        status.appendChild(ul);
+      }
+    } catch (e) {
+      S.kotakConnection = "failed";
       status.textContent = `Connection failed: ${e.message}`;
       status.className = "status err";
     } finally { button.disabled = false; }
@@ -575,7 +627,7 @@
   }
 
   function chatMarketSummary(context) {
-    const source = context.source === "breeze-live" ? "hybrid (live Breeze + bhavcopy EOD)" : context.source === "bhavcopy" ? "NSE bhavcopy (EOD)" : "synthetic demo";
+    const source = isLiveSource(context.source) ? `hybrid (live ${providerName(context.source)} + bhavcopy EOD)` : context.source === "bhavcopy" ? "NSE bhavcopy (EOD)" : "synthetic demo";
     const stock = context.view === "scan" ? null : context.stock, scan = context.view === "scan" ? context.scan : null;
     if (stock && stock.issue) return `${stock.symbol || "This stock"} has a data issue: ${stock.issue.detail || stock.issue.title}. No trade was scored from this result.`;
     if (stock && stock.regime) {
@@ -588,25 +640,25 @@
       else values.push("IV rank unavailable");
       if (g.rv20 != null) values.push("realized volatility " + pct(g.rv20, 1));
       if (oi.pcr != null) values.push("put/call OI ratio " + oi.pcr.toFixed(2));
-      return `${stock.symbol} as of ${stock.asof || "the displayed date"} using ${source}: ${values.join("; ")}. ${context.quote && fin(context.quote.ltp) ? `Latest on-demand Breeze quote: ${inr(context.quote.ltp, 2)}.` : ""}`;
+      return `${stock.symbol} as of ${stock.asof || "the displayed date"} using ${source}: ${values.join("; ")}. ${context.quote && fin(context.quote.ltp) ? `Latest on-demand ${context.quote.provider || "broker"} quote: ${inr(context.quote.ltp, 2)}.` : ""}`;
     }
     if (scan && scan.issue) return `The market scan has a data issue: ${scan.issue.detail || scan.issue.title}.`;
     if (scan && scan.market) {
       const m = scan.market;
       return `Market scan as of ${scan.asof || "the displayed date"} using ${source}: ${scan.eligible || 0} eligible stocks; ${m.bullish || 0} bullish, ${m.neutral || 0} range-bound, ${m.bearish || 0} bearish. Median IV rank ${m.median_iv_rank == null ? "unavailable" : m.median_iv_rank.toFixed(0)}, median put/call OI ratio ${m.median_pcr == null ? "unavailable" : m.median_pcr.toFixed(2)}.`;
     }
-    if (context.quote && fin(context.quote.ltp)) return `No strategy snapshot is displayed. The latest on-demand Breeze quote for ${context.quote.symbol || "the selected stock"} is ${inr(context.quote.ltp, 2)}${context.quote.timestamp ? ` at ${context.quote.timestamp}` : ""}.`;
+    if (context.quote && fin(context.quote.ltp)) return `No strategy snapshot is displayed. The latest on-demand ${context.quote.provider || "broker"} quote for ${context.quote.symbol || "the selected stock"} is ${inr(context.quote.ltp, 2)}${context.quote.timestamp ? ` at ${context.quote.timestamp}` : ""}.`;
     return "No current market values are displayed yet. Load a stock quote, run a single-stock suggestion, or run a market scan first.";
   }
 
   function answerAppChat(question, context) {
     const q = String(question || "").trim().toLowerCase(), c = context || {};
-    if (!q) return "Ask about the UI, workflow, Breeze connection, displayed values, or current trade ideas.";
+    if (!q) return "Ask about the UI, workflow, Breeze or Kotak Neo connection, displayed values, or current trade ideas.";
     const stock = c.view === "scan" ? null : c.stock, scan = c.view === "scan" ? c.scan : null;
     const workflowQuestion = /\b(ui|interface|workflow|how (do|can|should)|steps|where|navigate|settings|tab|tabs|backtest|evaluate|single stock|market scan|sync|breeze live)\b/.test(q);
     if (workflowQuestion) {
       if (/\bsettings\b|credential|api key|session token/.test(q)) {
-        return "Open Settings to configure a source, enter Breeze credentials, or test the connection. Credentials stay in page memory and are not saved by the app-only chat. Confidence: High — this is the displayed UI workflow.";
+        return "Open Settings to enter Breeze or Kotak Neo credentials and test a connection. Credentials stay in page memory and are not saved by the app-only chat. Confidence: High — this is the displayed UI workflow.";
       }
       if (/\bbacktest\b/.test(q)) {
         return "Choose a stock, set the backtest inputs, and use Backtest to replay historical outcomes. Review assumptions and costs rather than treating past results as a guarantee. Confidence: Medium — use the exact current inputs shown.";
@@ -617,14 +669,14 @@
       if (/\bsync\b|latest bhavcopy|download data/.test(q)) {
         return "Open Settings and use Sync latest bhavcopy, then wait for the refresh to complete. Synced bhavcopy data is end-of-day settlement data, not live intraday data. Confidence: High — this is the displayed workflow.";
       }
-      if (/\bbreeze live\b|live quote|refresh live/.test(q)) {
-        return "Open Settings, test the Breeze connection, select Breeze live if supported, then use Refresh live quote. A timestamped quote is separate from EOD bhavcopy or synthetic demo data. Confidence: High — this is the displayed workflow.";
+      if (/\bbreeze live\b|\bkotak neo\b|live quote|refresh live/.test(q)) {
+        return "Open Settings and test a Breeze or Kotak Neo connection. Select that provider's live source for strategies, or choose the on-demand quote provider and use Refresh live quote. A timestamped quote is separate from EOD bhavcopy or synthetic demo data. Confidence: High — this is the displayed workflow.";
       }
       if (/\bmarket scan\b|\bscan\b/.test(q)) {
         return "Run Market scan from the Scan tab, use the bias/type filters, and review the qualifying shortlist. Then open a stock for trade details. Confidence: High — this describes the visible workflow.";
       }
       if (/\bsingle stock\b|single-stock|suggest trades|one stock/.test(q)) {
-        return "Choose a stock, select bhavcopy or Breeze-live source, and use Suggest trades. Review the legs, maximum loss, exit plan, and score before any decision. Confidence: High — this describes the visible workflow.";
+        return "Choose a stock, select bhavcopy, Breeze-live, or Kotak Neo-live source, and use Suggest trades. Review the legs, maximum loss, exit plan, and score before any decision. Confidence: High — this describes the visible workflow.";
       }
       return "Brief workflow: sync bhavcopy or test Breeze in Settings; run Market scan or choose one stock; use Suggest trades; optionally open Backtest or Evaluate. Confidence: High — these controls are shown in the UI.";
     }
@@ -632,18 +684,20 @@
       return "A trade score is a rule-fit rating, not a win probability; the win probability is a separate number from a simulation of the trade as managed, shown with a range and a confidence grade. Example: signal 25 + IV fit 20 + variance premium 10 + Greek fit 15 + trade quality 12 + OI 3 − costs 10 = 75/100. A scan shortlist score is a separate first-pass ranking using trend, IV, OI alignment, and liquidity. Confidence: High — this follows the app's displayed score components.";
     }
     const connectionQuestion = /\b(connection|connected|disconnect|authentication|authenticated|test connection)\b/.test(q)
-      || (/\bbreeze\b/.test(q) && /\b(status|test|working|credential|api)\b/.test(q));
+      || (/\b(breeze|kotak|neo)\b/.test(q) && /\b(status|test|working|credential|api)\b/.test(q));
     if (connectionQuestion) {
-      if (c.connection === "connected") return "The last Breeze connection test in this page succeeded. This is not a guarantee that the current feed is still available. Confidence: High — the result is directly displayed.";
-      if (c.connection === "failed") return "The last Breeze connection test in this page failed. Check the message in Settings and test again. Confidence: High — the failure result is directly displayed.";
-      return "Breeze has not been tested in this page yet. Open Settings and choose Test connection. Confidence: Medium — no test result is loaded.";
+      const connection = /\b(kotak|neo)\b/.test(q) ? c.kotakConnection : c.connection;
+      const broker = /\b(kotak|neo)\b/.test(q) ? "Kotak Neo" : "ICICI Breeze";
+      if (connection === "connected") return `The last ${broker} connection test in this page succeeded. This is not a guarantee that the current feed is still available. Confidence: High — the result is directly displayed.`;
+      if (connection === "failed") return `The last ${broker} connection test in this page failed. Check the message in Settings and test again. Confidence: High — the failure result is directly displayed.`;
+      return `${broker} has not been tested in this page yet. Open Settings and choose Test connection. Confidence: Medium — no test result is loaded.`;
     }
     if (/\b(quote|ltp|price)\b/.test(q)) {
       if (c.quote && fin(c.quote.ltp)) {
         const change = fin(c.quote.change) ? `; change ${sgn(c.quote.change, 2)} (${sgn(c.quote.change_pct, 2)}%)` : "";
-        return `Latest on-demand Breeze quote for ${c.quote.symbol || "the selected stock"}: LTP ${inr(c.quote.ltp, 2)}${change}${c.quote.timestamp ? `; timestamp ${c.quote.timestamp}` : ""}. Confidence: High — the quote is timestamped and loaded in the page.`;
+        return `Latest on-demand ${c.quote.provider || "broker"} quote for ${c.quote.symbol || "the selected stock"}: LTP ${inr(c.quote.ltp, 2)}${change}${c.quote.timestamp ? `; timestamp ${c.quote.timestamp}` : ""}. Confidence: High — the quote is timestamped and loaded in the page.`;
       }
-      if (stock && stock.regime && stock.regime.spot != null) return `No on-demand Breeze quote is loaded. The displayed ${stock.source === "breeze-live" ? "Breeze" : "strategy"} spot for ${stock.symbol} is ${inr(stock.regime.spot, 2)} as of ${stock.asof || "the displayed date"}. Confidence: Medium — this is a strategy snapshot, not a fresh quote.`;
+      if (stock && stock.regime && stock.regime.spot != null) return `No on-demand quote is loaded. The displayed ${isLiveSource(stock.source) ? providerName(stock.source) : "strategy"} spot for ${stock.symbol} is ${inr(stock.regime.spot, 2)} as of ${stock.asof || "the displayed date"}. Confidence: Medium — this is a strategy snapshot, not a fresh quote.`;
       return "No quote is loaded. Choose a stock and press Refresh live quote, or run a suggestion to see its strategy spot. Confidence: Low — no quote is available.";
     }
     const valueQuestion = /\b(value|values|metric|metrics|market|data|trend|rsi|iv|volatility|pcr|put.call|open interest|spot)\b/.test(q);
@@ -654,7 +708,7 @@
       }
       if (/\biv rank\b/.test(q) && stock && stock.regime) {
         const rank = stock.regime.iv_rank;
-        return `Displayed IV rank for ${stock.symbol} is ${rank == null ? "unavailable" : rank.toFixed(0) + "/100"}. ${stock.source === "breeze-live" ? "It uses only the recent option history returned by Breeze, not a one-year daily history." : "It compares implied volatility with the available stored history."}`;
+        return `Displayed IV rank for ${stock.symbol} is ${rank == null ? "unavailable" : rank.toFixed(0) + "/100"}. ${isLiveSource(stock.source) ? `It uses only the recent option history returned by ${providerName(stock.source)}, not a one-year daily history.` : "It compares implied volatility with the available stored history."}`;
       }
       if (/\bpcr\b|put.call|open interest/.test(q) && stock && stock.oi) {
         const oi = stock.oi;
@@ -685,11 +739,11 @@
 
   function chatContextText() {
     const context = {
-      view: S.view, source: S.source, connection: S.breezeConnection, quote: S.liveQuote,
+      view: S.view, source: S.source, connection: S.breezeConnection, kotakConnection: S.kotakConnection, quote: S.liveQuote,
       stock: S.sug, scan: S.scan, filter: S.filter
     };
     const lines = [
-      "UI workflow: Settings syncs bhavcopy or configures Breeze and tests the connection; Market scan scans eligible stocks; a selected stock can run Suggest trades; Backtest and Evaluate provide historical and outcome review.",
+      "UI workflow: Settings syncs bhavcopy or configures Breeze/Kotak Neo and tests the connection; Market scan scans eligible stocks; a selected stock can run Suggest trades; Backtest and Evaluate provide historical and outcome review.",
       chatMarketSummary(context)
     ];
     if (S.view === "scan" && S.scan && Array.isArray(S.scan.ideas)) {
@@ -733,7 +787,7 @@
     renderChatHistory();
     if (S.chatMode !== "model") {
       S.chat.push({ role: "assistant", content: answerAppChat(question, {
-        view: S.view, source: S.source, connection: S.breezeConnection, quote: S.liveQuote,
+        view: S.view, source: S.source, connection: S.breezeConnection, kotakConnection: S.kotakConnection, quote: S.liveQuote,
         stock: S.sug, scan: S.scan, filter: S.filter
       }) });
       status.textContent = "Answered from app data only; no model or external service was used.";
@@ -771,7 +825,7 @@
 
   async function loadExpiryOptions() {
     const wrap = $("#fnoExpiryWrap"), sel = $("#fnoExpiry");
-    const enabled = S.mode === "market" ? (S.source === "bhavcopy" || S.source === "breeze-live") : !!val("#fnoSym").trim();
+    const enabled = S.mode === "market" ? (S.source === "bhavcopy" || isLiveSource()) : !!val("#fnoSym").trim();
     wrap.style.display = enabled ? "" : "none";
     if (!enabled) { sel.disabled = true; return; }
     const keep = sel.value;
@@ -779,7 +833,7 @@
     sel.innerHTML = `<option value="">Loading expiries…</option>`;
     try {
       const query = new URLSearchParams({ source: S.source });
-      if (S.source !== "breeze-live" && val("#fnoAsof")) query.set("asof", val("#fnoAsof"));
+      if (!isLiveSource() && val("#fnoAsof")) query.set("asof", val("#fnoAsof"));
       if (S.mode === "one" && val("#fnoSym").trim()) query.set("symbol", val("#fnoSym").trim().toUpperCase());
       const result = await api("/expiries?" + query.toString());
       const expiries = Array.isArray(result.expiries) ? result.expiries : [];
@@ -788,10 +842,10 @@
         : `<option value="">No expiries available</option>`;
       sel.value = expiries.includes(keep) ? keep : (expiries[0] || "");
       sel.disabled = expiries.length === 0;
-      $("#fnoExpiryHint").textContent = S.source === "breeze-live"
+      $("#fnoExpiryHint").textContent = isLiveSource()
         ? result.expiry_source === "bhavcopy"
-          ? `Upcoming expiries for ${val("#fnoSym").trim().toUpperCase()} from loaded NSE option data; Breeze must return a live chain for the selected expiry.`
-          : `Estimated monthly expiries for ${val("#fnoSym").trim().toUpperCase()} (no loaded NSE contracts); verify against Breeze.`
+          ? `Upcoming expiries for ${val("#fnoSym").trim().toUpperCase()} from loaded NSE option data; ${providerName(S.source)} must return a live chain for the selected expiry.`
+          : `Estimated monthly expiries for ${val("#fnoSym").trim().toUpperCase()} (no loaded NSE contracts); verify against ${providerName(S.source)}.`
         : S.mode === "one" ? `Expiries available for ${val("#fnoSym").trim().toUpperCase()} on the selected day.`
         : "Only expiries with option data on the selected day are listed.";
       if (!expiries.length) say("#fnoMsg", "No upcoming option expiries are available for this day.", "err");
@@ -865,12 +919,12 @@
   function params() {
     return { source: S.source, symbol: val("#fnoSym").trim().toUpperCase(), asof: val("#fnoAsof") || undefined, risk_budget: +val("#fnoRisk") || 0,
              min_score: +val("#fnoMin"), min_volume: +val("#fnoVol") || 0, min_oi: +val("#fnoOi") || 0,
-             allow_futures: S.source === "breeze-live" ? false : $("#fnoFut").checked, iv_scale: +val("#fnoIv") || 1,
-             ...(S.source === "breeze-live" ? breezeCredentials() : {}) };
+             allow_futures: isLiveSource() ? false : $("#fnoFut").checked, iv_scale: +val("#fnoIv") || 1,
+             ...(S.source === "kotak-live" ? kotakCredentials() : S.source === "breeze-live" ? breezeCredentials() : {}) };
   }
 
   function setTab(t) {
-    if (t === "bt" && S.source === "breeze-live") return;
+    if (t === "bt" && isLiveSource()) return;
     S.tab = t;
     S.host.querySelectorAll(".fno-tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === t));
     $("#fnoPanSug").hidden = t !== "sug"; $("#fnoPanBt").hidden = t !== "bt"; $("#fnoPanLog").hidden = t !== "log";
@@ -880,7 +934,7 @@
   /* ------------------------------------------------------------------ suggestions */
   async function runSuggest() {
     const p = params(); if (!p.symbol) { say("#fnoMsg", "Enter a symbol.", "err"); return; }
-    if (S.source === "breeze-live") delete p.asof;
+    if (isLiveSource()) delete p.asof;
     await loadExpiryOptions();
     p.expiry = val("#fnoExpiry");
     if (!p.expiry) { say("#fnoMsg", "No option expiry is available for this symbol and date.", "err"); return; }
@@ -1062,9 +1116,9 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
     let h = `<h2 style="font-size:15px;margin:0 0 4px">${esc(r.symbol)} <span class="mute" style="font-weight:400">as of ${esc(fdate(r.asof))}${r.expiry ? " · trade expiry " + esc(fdate(r.expiry)) : ""}</span></h2>`;
     if (r.issue) { el.innerHTML = h + issuePanel(r.issue) + (r.data_notes || []).map(n => `<div class="note info">${esc(n)}</div>`).join(""); wireFix(el, runSuggest); return; }
     const notes = r.data_notes || [];
-    if (r.live_fallback) h += `<div class="note bad"><b>Live Breeze data was unavailable: this is end-of-day data.</b> ${esc(r.live_fallback.reason)} Open Settings, enter this symbol and choose Test connection to see which step failed.</div>`;
+    if (r.live_fallback) h += `<div class="note bad"><b>Live ${esc(providerName(r.live_fallback.requested_source))} data was unavailable: this is end-of-day data.</b> ${esc(r.live_fallback.reason)} Open Settings, enter this symbol and choose Test connection to see which step failed.</div>`;
     h += (r.source === "synthetic" ? notes.map(n => `<div class="note bad">${esc(n)}</div>`).join("")
-      : notes.length ? `<details><summary>About this data (${notes.length} note${notes.length > 1 ? "s" : ""})</summary>${notes.map(n => `<div class="note info">${esc(n)}</div>`).join("")}</details>` : "") + regimeStrip(r.regime, r.oi, r.source === "breeze-live");
+      : notes.length ? `<details><summary>About this data (${notes.length} note${notes.length > 1 ? "s" : ""})</summary>${notes.map(n => `<div class="note info">${esc(n)}</div>`).join("")}</details>` : "") + regimeStrip(r.regime, r.oi, isLiveSource(r.source));
     if (!r.suggestions.length) h += `<div class="panel"><h3>No trade</h3><div style="font-size:15px;margin-bottom:6px">${esc(r.note || "Nothing passed the filters.")}</div><div class="hint">Staying out is a valid output. The rules only suggest a trade when the trend, the IV level, the Greeks and the costs agree.</div></div>`;
     h += r.suggestions.map((x, i) => suggestionCard(x, i, {})).join("");
     if (r.rejected.length) h += `<details><summary>${r.rejected.length} candidate${r.rejected.length > 1 ? "s" : ""} considered and rejected</summary><ul class="why">${r.rejected.map(x => `<li><b>${esc(x.structure)}</b>: ${esc(x.reason)}</li>`).join("")}</ul></details>`;
@@ -1103,18 +1157,20 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
 
   function setMode(m, skipExpiryLoad) {
     S.mode = m; S.view = m === "market" ? "scan" : "stock";
+    const live = isLiveSource(), provider = providerName(S.source);
     $("#fnoModeMkt").classList.toggle("on", m === "market"); $("#fnoModeOne").classList.toggle("on", m === "one");
     $("#fnoModeMkt").setAttribute("aria-pressed", m === "market"); $("#fnoModeOne").setAttribute("aria-pressed", m === "one");
     $("#fnoSymWrap").style.display = m === "one" ? "" : "none";
-    $("#fnoExpiryWrap").style.display = (m === "market" ? (S.source === "bhavcopy" || S.source === "breeze-live") : !!val("#fnoSym").trim()) ? "" : "none";
-    $("#fnoLiveScanWrap").style.display = m === "market" && S.source === "breeze-live" ? "" : "none";
-    $("#fnoAutoWrap").style.display = S.source === "breeze-live" ? "" : "none";
+    $("#fnoExpiryWrap").style.display = (m === "market" ? (S.source === "bhavcopy" || live) : !!val("#fnoSym").trim()) ? "" : "none";
+    $("#fnoLiveScanWrap").style.display = m === "market" && live ? "" : "none";
+    $("#fnoLiveWs").closest("label").style.display = S.source === "kotak-live" ? "none" : "";
+    $("#fnoAutoWrap").style.display = live ? "" : "none";
     $("#fnoRunSug").textContent = m === "market" ? "Find trades" : "Suggest trades";
-    $("#fnoRunBt").style.display = m === "one" && S.source !== "breeze-live" ? "" : "none";
+    $("#fnoRunBt").style.display = m === "one" && !live ? "" : "none";
     $("#fnoModeMkt").disabled = false;
-    $("#fnoModeHint").textContent = S.source === "breeze-live"
-      ? (m === "market" ? "Prices every F&O stock live, re-ranks on today's moves, then evaluates the best on live option chains. History and IV rank come from stored bhavcopy. Takes a few minutes; Breeze limits calls."
-                        : "Breeze-live evaluates one stock using the live option chain and daily candles, with today's price as the latest candle.")
+    $("#fnoModeHint").textContent = live
+      ? (m === "market" ? `Prices every F&O stock live, re-ranks on today's moves, then evaluates the best on live option chains. History and IV rank come from stored bhavcopy. ${provider} call limits apply.`
+                        : `${provider}-live evaluates one stock using the live option chain and daily candles, with today's price as the latest candle.`)
       : m === "market" ? "Scans every F&O stock and ranks the best trades by Greeks and open interest. No stock needed." : "Looks at one stock in detail: its trend, IV, open interest and the best trades.";
     if (S.status && !skipExpiryLoad) loadExpiryOptions();
     renderMain();
@@ -1124,7 +1180,7 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
   function openStock(sym, backtest) { setMode("one"); $("#fnoSym").value = sym; if (backtest) runBacktest(); else { setTab("sug"); runSuggest(); } }
 
   async function runScan() {
-    if (S.source === "breeze-live") return runLiveScan();
+    if (isLiveSource()) return runLiveScan();
     const expiry = S.source === "bhavcopy" ? val("#fnoExpiry") : "";
     if (S.source === "bhavcopy" && !expiry) { say("#fnoMsg", "Select an available option expiry first.", "err"); return; }
     const b = $("#fnoRunSug"); b.disabled = true; setTab("sug"); S.view = "scan";
@@ -1148,7 +1204,7 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
         if (!S.host || !S.host.isConnected) return null;
         const st = await api("/live-scan/status?id=" + encodeURIComponent(job.job || job.id));
         if (st.state === "queued" || st.state === "running") {
-          say("#fnoMsg", busy(`${label}: ${st.stage}${st.total ? ` — ${st.done} of ${st.total}` : ""}${st.current ? ` (${st.current})` : ""} · ${st.api_calls} Breeze calls used · ${Math.round(st.elapsed_s)}s `) + ` <button type="button" class="small" id="fnoLiveCancel">Cancel</button>`);
+          say("#fnoMsg", busy(`${label}: ${st.stage}${st.total ? ` — ${st.done} of ${st.total}` : ""}${st.current ? ` (${st.current})` : ""} · ${st.api_calls} ${providerName(S.source)} calls used · ${Math.round(st.elapsed_s)}s `) + ` <button type="button" class="small" id="fnoLiveCancel">Cancel</button>`);
           const c = $("#fnoLiveCancel"); if (c) c.onclick = async () => { c.disabled = true; try { await post("/live-scan/cancel", { id: st.id }); } catch (e) { /* the next poll reports the state */ } };
           await sleep(2000); continue;
         }
@@ -1160,11 +1216,11 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
     finally { S.liveBusy = false; }
   }
 
-  /** Whole-market scan on live Breeze data: stage A prices every stock, stage B evaluates the best on live chains. */
+  /** Whole-market scan on live broker data: stage A prices the universe, stage B evaluates the best on live chains. */
   async function runLiveScan() {
     const b = $("#fnoRunSug"); b.disabled = true; setTab("sug"); S.view = "scan";
     const req = Object.assign(params(), { top_n: 10, shortlist: Math.max(5, Math.min(120, +val("#fnoLiveN") || 30)), scope: val("#fnoLiveScope") || "top_traded",
-      use_ws: $("#fnoLiveWs").checked });
+      use_ws: S.source === "breeze-live" && $("#fnoLiveWs").checked });
     if (val("#fnoExpiry")) req.expiry = val("#fnoExpiry");
     delete req.asof; delete req.symbol;
     try {
@@ -1173,13 +1229,14 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
     } finally { b.disabled = false; }
   }
 
-  /** Re-pull the best ideas on screen (about 4 Breeze calls each) and merge them into the list. */
+  /** Re-pull the best ideas on screen and merge them into the list. */
   async function refreshLive() {
     const old = S.scan;
-    if (!old || old.source !== "breeze-live" || S.liveBusy) return;
+    if (!old || !isLiveSource(old.source) || S.liveBusy) return;
     const syms = (old.ideas || []).slice(0, 8).map(i => i.symbol);
     if (!syms.length) { say("#fnoMsg", "There are no ideas to refresh. Run Find trades first.", "err"); return; }
-    const req = Object.assign(params(), { symbols: syms, refresh: true, shortlist: syms.length, top_n: syms.length, use_ws: $("#fnoLiveWs").checked });
+    const req = Object.assign(params(), { symbols: syms, refresh: true, shortlist: syms.length, top_n: syms.length,
+      use_ws: S.source === "breeze-live" && $("#fnoLiveWs").checked });
     if (old.expiry) req.expiry = old.expiry;
     delete req.asof; delete req.symbol;
     const st = await liveJob(req, "Refreshing live data");
@@ -1197,11 +1254,11 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
   const stopAuto = () => { if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; } };
   async function autoTick() {
     if (!S.host || !S.host.isConnected) { stopAuto(); return; }
-    if (S.source !== "breeze-live" || S.liveBusy || document.hidden) return;
+    if (!isLiveSource() || S.liveBusy || document.hidden) return;
     try { S.status = await api("/status"); } catch (e) { return; }
     const ms = S.status.market_session, bb = S.status.breeze_budget, note = t => { const m = $("#fnoAutoMsg"); if (m) m.textContent = t; };
     if (ms && !ms.open) { note(`Market closed (${ms.ist} IST): auto-refresh is paused.`); return; }
-    if (bb && bb.remaining_today < 350) { stopAuto(); $("#fnoAutoLive").checked = false; note("Auto-refresh stopped: the day's Breeze allowance is nearly used."); return; }
+    if (S.source === "breeze-live" && bb && bb.remaining_today < 350) { stopAuto(); $("#fnoAutoLive").checked = false; note("Auto-refresh stopped: the day's Breeze allowance is nearly used."); return; }
     if (S.view === "scan") { S.autoN = (S.autoN || 0) + 1; if (S.autoN % 2) return; await refreshLive(); }
     else if (val("#fnoSym").trim()) await runSuggest();
     note(`Last auto-refresh ${new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}.`);
@@ -1209,11 +1266,13 @@ ${opt.scan ? `<div style="padding:10px 18px 12px"><button class="small" data-act
   function setAuto(on) { stopAuto(); S.autoN = 0; if (on) S.autoTimer = setInterval(autoTick, 5 * 60 * 1000); }
 
   function liveStrip(r) {
-    if (r.source !== "breeze-live" || r.api_calls == null) return "";
+    if (!isLiveSource(r.source) || r.api_calls == null) return "";
+    const provider = r.provider || providerName(r.source);
     const failed = Object.entries(r.failed || {}), rf = r.refreshed;
     const ps = r.price_source || {}, src = ps.websocket ? ` · prices: ${ps.websocket} by websocket${ps.rest ? `, ${ps.rest} by REST` : ""}` : (ps.websocket_status && !["off", "not used"].includes(ps.websocket_status) ? ` · websocket ${esc(ps.websocket_status)}` : "");
     const stageA = r.priced_live ? `${r.priced_live} of ${r.eligible} stocks priced live and re-ranked on today's moves` : (r.refresh ? "refresh of the stocks on screen" : r.stage_a && r.stage_a !== "not run" ? esc(r.stage_a) : "");
-    return `<div class="hint" style="margin:6px 0 10px">Live data: ${stageA ? stageA + " · " : ""}${r.fetched} of ${r.shortlisted} evaluated on live option chains${r.ranking_day ? ` · history from the ${esc(fdate(r.ranking_day))} bhavcopy` : ""} · ${r.api_calls} Breeze calls (${r.calls_remaining_today} left today) · ${r.elapsed_s}s
+    const callLabel = r.calls_remaining_today == null ? `${r.api_calls} ${esc(provider)} calls` : `${r.api_calls} ${esc(provider)} calls (${r.calls_remaining_today} left today)`;
+    return `<div class="hint" style="margin:6px 0 10px">Live data: ${stageA ? stageA + " · " : ""}${r.fetched} of ${r.shortlisted} evaluated on live option chains${r.ranking_day ? ` · history from the ${esc(fdate(r.ranking_day))} bhavcopy` : ""} · ${callLabel} · ${r.elapsed_s}s
       ${src} <button type="button" class="small" id="fnoRefreshLive" style="margin-left:8px">Refresh live data</button></div>`
       + (rf ? `<div class="hint" style="margin:-4px 0 10px">Refreshed ${rf.count} ideas at ${esc(rf.at)}.${rf.dropped.length ? ` No longer qualifying: ${esc(rf.dropped.join(", "))}.` : ""}</div>` : "")
       + (r.stopped ? `<div class="note bad">The scan stopped early: ${esc(r.stopped)}. Not evaluated: ${esc((r.not_reached || []).slice(0, 12).join(", "))}${(r.not_reached || []).length > 12 ? "…" : ""}.</div>` : "")
@@ -1271,7 +1330,7 @@ ${(r.top_shortlist || []).length ? `<div class="sec-title">Stocks that came clos
 
   /* ------------------------------------------------------------------ backtest */
   async function runBacktest() {
-    if (S.source === "breeze-live") { say("#fnoMsg", "Backtests require historical option-chain snapshots; Breeze-live is for current single-stock ideas only.", "err"); return; }
+    if (isLiveSource()) { say("#fnoMsg", "Backtests require historical option-chain snapshots; live broker sources are for current ideas only.", "err"); return; }
     const p = params(); if (!p.symbol) { say("#fnoMsg", "Enter a symbol.", "err"); return; }
     const b = $("#fnoRunBt"); b.disabled = true; setTab("bt"); say("#fnoMsg", busy("Backtesting the rules and a random-trend baseline… this can take 10 to 30 seconds."));
     try { S.bt = await post("/backtest", p); say("#fnoMsg", ""); renderBacktest(); } catch (e) { say("#fnoMsg", esc(e.message), "err"); } finally { b.disabled = false; }
@@ -1551,7 +1610,7 @@ ${o && o.attribution ? `<div><div class="sec-title">What drove the P&amp;L</div>
     host.innerHTML = shell();
     $("#fnoSource").addEventListener("change", async e => {
       S.source = e.target.value; S.sug = null; S.scan = null; S.liveQuote = null;
-      if (S.source === "breeze-live") { $("#fnoAsof").value = ""; setMode("one", true); setTab("sug"); }
+      if (isLiveSource()) { $("#fnoAsof").value = ""; setMode("one", true); setTab("sug"); }
       renderStatus(); await loadSymbols();
     });
     $("#fnoSync").addEventListener("click", () => doSync());
@@ -1568,19 +1627,26 @@ ${o && o.attribution ? `<div><div class="sec-title">What drove the P&amp;L</div>
     $("#fnoRunBt").addEventListener("click", runBacktest);
     $("#fnoSym").addEventListener("change", () => {
       S.liveQuote = null;
-      $("#fnoLiveQuote").textContent = S.source === "breeze-live"
-        ? "Refresh the ICICI Breeze quote or suggest trades from live 5-minute data."
-        : "ICICI Breeze quote is separate from strategy inputs, which use the selected market-data source.";
+      $("#fnoLiveQuote").textContent = isLiveSource()
+        ? `Refresh the ${providerName(S.source)} quote or suggest trades from live data.`
+        : "The on-demand broker quote is separate from strategy inputs, which use the selected market-data source.";
       loadExpiryOptions();
     });
     $("#fnoLiveRefresh").addEventListener("click", refreshLiveQuote);
     $("#fnoBreezeTest").addEventListener("click", testBreezeConnection);
+    $("#fnoKotakTest").addEventListener("click", testKotakConnection);
     ["#fnoBreezeApiKey", "#fnoBreezeApiSecret", "#fnoBreezeSessionToken"].forEach(sel => $(sel).addEventListener("input", () => {
       S.breezeConnection = "not tested";
       const status = $("#fnoBreezeTestStatus");
       status.textContent = "Credentials changed; test again.";
       status.className = "status";
     }));
+    $("#fnoKotakConsumerKey").addEventListener("input", () => {
+      S.kotakConnection = "not tested";
+      const status = $("#fnoKotakTestStatus");
+      status.textContent = "Consumer key changed; test again.";
+      status.className = "status";
+    });
     $("#fnoChatToggle").addEventListener("click", () => {
       const panel = $("#fnoChatPanel"), open = panel.hidden;
       panel.hidden = !open;

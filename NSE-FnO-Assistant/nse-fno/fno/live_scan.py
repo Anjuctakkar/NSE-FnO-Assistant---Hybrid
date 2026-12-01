@@ -1,5 +1,5 @@
 """
-Hybrid market data: bhavcopy end-of-day history as the BASE, ICICI Breeze as the LIVE overlay. One pipeline serves the single-stock
+Hybrid market data: bhavcopy end-of-day history as the BASE, a live broker as the overlay. One pipeline serves the single-stock
 view and the whole-market scan, so both see the same current picture.
 
     Base (EOD, stored)    the universe, daily price history, one year of daily ATM-IV history (so IV rank is a real one-year rank),
@@ -8,9 +8,9 @@ view and the whole-market scan, so both see the same current picture.
                           for ATR and swing levels, and the live option chain with bid/ask for pricing. The ATM IV that is ranked
                           against the stored history is the LIVE one.
 
-Whole-market scan, in two live stages, because one full live evaluation costs about 4 Breeze calls and the universe is ~200 stocks:
+Whole-market scan, in two live stages, because the universe is ~200 stocks and live broker calls are rate-limited:
 
-    Stage A  every eligible stock, 1 call each: the live quote. Every stock is re-scored on current prices (scanner.rerank_with_live),
+    Stage A every eligible stock: the live quote. Every stock is re-scored on current prices (scanner.rerank_with_live),
              so a stock that gapped or broke out today is ranked on today's price instead of last night's close.
     Stage B  the best `shortlist` stocks of that LIVE ranking, about 3 more calls each: daily candles and the option chain. The same
              selector as everywhere else (Greeks, costs, skew-aware win probability, managed-trade simulation) runs on live bid/ask.
@@ -27,7 +27,7 @@ Limits you should know about:
   * Open-interest build-up is from the last stored bhavcopy (the previous session); the live chain adds the OI snapshot only.
   * Futures are not offered (no live futures quote is fetched).
   * A job stops early, and says so, when its call budget or the day's remaining allowance runs out. Stocks not reached are listed.
-  * It does not know NSE holidays: outside market hours Breeze returns the last close and the result is only as current as that.
+  * It does not know NSE holidays: outside market hours a broker may return the last close and the result is only as current as that.
 """
 from __future__ import annotations
 
@@ -37,12 +37,13 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from .breeze_market import GLOBAL_LIMITER, BreezeFatalError, BreezeMarketClient, MarketDataError, is_auth_problem
 from .config import StrategyConfig
 from .data import StaticProvider, chain_from_records
 from .expiry import default_lot_size, monthly_expiries
+from .kotak_market import KotakFatalError, KotakMarketClient
 from .scanner import Row, ScanConfig, market_context, pass_one, rerank_with_live
 from .selector import suggest
 from .summary import SummaryIndex
@@ -55,7 +56,7 @@ class LiveScanConfig:
     shortlist: int = 30            # stocks evaluated in full on live data (about 3 calls each after the stage-A quote)
     quote_all: bool = True         # stage A: refresh every eligible stock's price first (1 call each) and re-rank
     top_n: int = 10                # ideas returned
-    max_calls: int = 600           # this job never spends more than this many Breeze calls (stage A ~200 + stage B ~3 per stock)
+    max_calls: int = 600           # this job never spends more than this many broker calls
     reserve_calls: int = 300       # ... nor dips into the last N of the day's allowance, kept for single-stock use
     history_days: int = 420        # calendar days of daily candles requested
     min_bars: int = 60
@@ -133,17 +134,17 @@ class LiveScanManager:
 
 
 def _fatal(exc: Exception) -> bool:
-    """Stop the whole scan? Only for a problem every further call would share (see BreezeFatalError). The class is authoritative; the text check
+    """Stop the whole scan? Only for a problem every further call would share. The class is authoritative; the text check
     covers errors that reach us as plain text, and uses specific phrases only: this scan used to look for the bare word "session", which also
     appears in the advice that ends an ordinary one-symbol failure, so a single bad stock stopped the whole market scan."""
-    return isinstance(exc, BreezeFatalError) or is_auth_problem(str(exc))
+    return isinstance(exc, (BreezeFatalError, KotakFatalError)) or is_auth_problem(str(exc))
 
 
 PER_SYMBOL_HINTS = ("could not map", "could not resolve", "no stock quote", "valid live price", "no data", "no usable option")
 
 
 def per_symbol_problem(text: str) -> bool:
-    """A failure that belongs to THIS symbol (Breeze does not know the code, no data for it), as opposed to one every symbol would share (a gateway
+    """A failure that belongs to THIS symbol (the broker does not know the code, no data for it), as opposed to one every symbol would share (a gateway
     error, a rate limit). Per-symbol problems never stop a scan, however many come in a row."""
     t = str(text).casefold()
     return any(h in t for h in PER_SYMBOL_HINTS)
@@ -162,11 +163,14 @@ def summarise_failures(failed: dict[str, str], examples: int = 4) -> list[dict[s
     for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1])):
         g: dict[str, Any] = {"reason": k, "count": len(v), "examples": v[:examples]}
         low = k.casefold()
+        provider = "Kotak Neo" if "kotak neo" in low else "Breeze"
         if any(h in low for h in ("expecting value", "extra data", "non-json", "invalid json")):
-            g["hint"] = ("Breeze sent an empty or non-JSON page instead of data: it is throttling requests (or, rarely, the session expired). "
+            g["hint"] = (f"{provider} sent an empty or non-JSON page instead of data: it may be throttling requests. "
                          "The scan has slowed its pace; wait a minute and run it again, or lower the number of stocks.")
         elif "could not map" in low or "could not resolve" in low:
-            g["hint"] = "Breeze has no code for this symbol. Set BREEZE_STOCK_CODES=SYMBOL=CODE if you know it."
+            g["hint"] = ("Breeze has no code for this symbol. Set BREEZE_STOCK_CODES=SYMBOL=CODE if you know it."
+                         if provider == "Breeze" else
+                         "Kotak Neo has no instrument mapping for this symbol. Verify the NSE symbol and available contract.")
         out.append(g)
     return out
 
@@ -231,7 +235,7 @@ def shortlist_rows(ctx, asof: dt.date, cfg: StrategyConfig, lcfg: LiveScanConfig
     if not days:
         if not symbols:
             raise ValueError("The whole-market scan needs a stock universe. Sync NSE bhavcopy once (Settings, free) so the scan can rank every F&O "
-                             "stock before spending Breeze calls, or name the stocks to scan.")
+                             "stock before spending live-data calls, or name the stocks to scan.")
         return [], {}, {}, None, len(symbols)
     last = days[-1]
     idx = SummaryIndex(ctx.store, ctx.mkt)
@@ -257,12 +261,15 @@ def shortlist_rows(ctx, asof: dt.date, cfg: StrategyConfig, lcfg: LiveScanConfig
 def hybrid_inputs(ctx, client, symbol: str, asof: dt.date, expiry: dt.date, base: HistoryBase, lcfg: LiveScanConfig, service_mod,
                   quote: Optional[dict[str, Any]] = None) -> tuple[StaticProvider, list[dict[str, Any]], dict[str, Any], Any, list[str]]:
     """The one hybrid pipeline. Returns (provider, daily bars, live quote, live chain, notes). Raises MarketDataError when the stock
-    cannot be priced. Daily candles come from Breeze (real high/low); if they are unavailable the stored closes are used instead."""
+    cannot be priced. Daily candles come from the selected broker (real high/low); if unavailable the stored closes are used instead."""
     notes: list[str] = []
     quote = quote or client.get_stock_quote(symbol)
     bars: Optional[list[dict[str, Any]]] = None
+    source_id = getattr(client, "source_id", "breeze-live")
+    provider = getattr(client, "provider", "ICICI Breeze")
     cache = getattr(ctx, "daily_cache", None)
-    cached = cache.get((symbol, asof)) if cache is not None else None
+    cache_key = (symbol, asof, source_id)
+    cached = cache.get(cache_key) if cache is not None else None
     if cached is not None:                                           # completed daily candles do not change during the day: one fetch per stock
         bars = cached
     elif hasattr(client, "get_daily_bars"):
@@ -274,13 +281,15 @@ def hybrid_inputs(ctx, client, symbol: str, asof: dt.date, expiry: dt.date, base
             if _fatal(exc):
                 raise
             got = []
-            notes.append(f"Breeze daily candles were unavailable ({str(exc)[:80]}): stored bhavcopy closes were used for the trend.")
+            notes.append(f"{provider} daily candles were unavailable ({str(exc)[:80]}): stored bhavcopy closes were used for the trend.")
         if len(got) >= lcfg.min_bars:
             bars = got
+            if source_id == "kotak-live":
+                notes.append("Kotak Neo daily candles are limited to 180 calendar days.")
             if cache is not None:
-                for k in [k for k in cache if k[1] != asof]:         # yesterday's entries are no longer needed
+                for k in [k for k in cache if k[2] == source_id and k[1] != asof]:  # yesterday's entries are no longer needed
                     cache.pop(k, None)
-                cache[(symbol, asof)] = got
+                cache[cache_key] = got
     if bars is None:
         bars = [b for b in base.bars]
         if not any("closes were used" in n for n in notes):
@@ -296,21 +305,21 @@ def hybrid_inputs(ctx, client, symbol: str, asof: dt.date, expiry: dt.date, base
     if not chain.quotes:
         raise MarketDataError(f"no usable option quotes for {symbol} expiry {expiry}")
     prov = StaticProvider(symbol, bars, {expiry: chain}, list(base.iv_history), periods_per_year=252, snapshot_asof=asof)
-    prov.name = "breeze-live"
+    prov.name = source_id
     return prov, bars, quote, chain, notes
 
 
-def hybrid_notes(base: HistoryBase, quote: dict[str, Any]) -> list[str]:
-    out = ["Hybrid data. Live (Breeze, now): the price (today's candle), the option chain with bid/ask, and the ATM IV that is ranked. "
+def hybrid_notes(base: HistoryBase, quote: dict[str, Any], provider: str = "ICICI Breeze") -> list[str]:
+    out = [f"Hybrid data. Live ({provider}, now): the price (today's candle), the option chain with bid/ask, and the ATM IV that is ranked. "
            "End-of-day (stored bhavcopy): the daily history, the one-year IV history behind IV rank, and futures/open-interest build-up."]
     if not base.iv_history:
         out.append("No stored IV history for this stock: IV rank is unknown and treated as neutral.")
     if quote.get("timestamp"):
-        out.append(f"Breeze cash-quote timestamp: {quote['timestamp']}.")
+        out.append(f"{provider} cash-quote timestamp: {quote['timestamp']}.")
     return out
 
 
-def _evaluate_stock(ctx, client: BreezeMarketClient, row: Row, hist: list[dict[str, Any]], asof: dt.date, expiry: dt.date,
+def _evaluate_stock(ctx, client: Union[BreezeMarketClient, KotakMarketClient], row: Row, hist: list[dict[str, Any]], asof: dt.date, expiry: dt.date,
                     cfg: StrategyConfig, lcfg: LiveScanConfig, service_mod, quote: Optional[dict[str, Any]] = None) -> tuple[Any, float, Optional[str]]:
     """Evaluate one stock on live data. Returns (SuggestResult or None, live spot, problem)."""
     base = HistoryBase(list(row.iv_history), [dict(b) for b in row.bars if b["date"] < asof], int(hist[-1]["lot"]) if hist and hist[-1].get("lot") else None)
@@ -320,8 +329,9 @@ def _evaluate_stock(ctx, client: BreezeMarketClient, row: Row, hist: list[dict[s
         if _fatal(exc) or _rate_limited(exc):
             raise
         return None, (quote or {}).get("ltp", 0.0), str(exc)[:160]
+    source_id = getattr(client, "source_id", "breeze-live")
     res = suggest(row.symbol, bars, prov, asof, replace(cfg, allow_futures=False), ctx.mkt, ctx.cm, top_n=3, selected_expiry=expiry,
-                  calibration=ctx.calibration("breeze-live"))
+                  calibration=ctx.calibration(source_id))
     return res, quote["ltp"], None
 
 
@@ -377,11 +387,13 @@ def ws_quotes(client, symbols: list[str], req: dict[str, Any], service_mod, wait
     return ticks, info
 
 
-def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: LiveScanJob, service_mod,
+def run_live_scan(ctx, req: dict[str, Any], client: Union[BreezeMarketClient, KotakMarketClient], job: LiveScanJob, service_mod,
                   lcfg: Optional[LiveScanConfig] = None) -> dict[str, Any]:
     """The whole scan. `service_mod` is fno.service (passed in to avoid an import cycle). `req` options: shortlist, top_n, max_calls,
     expiry, symbols, quote_all (default true), refresh (true = evaluate only the named symbols, skip stage A)."""
     lcfg = lcfg or LiveScanConfig()
+    source_id = getattr(client, "source_id", "breeze-live")
+    provider = getattr(client, "provider", "ICICI Breeze")
     t0 = _clock()
     limiter = client.limiter or GLOBAL_LIMITER
     calls0 = limiter.used_today
@@ -396,8 +408,8 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
     if not rows and symbols:                                       # no stored data at all: fetch the named stocks, IV rank unknown
         rows = [Row(s, None, 0.0, None, None, None, None, None, 0, 0) for s in symbols]       # type: ignore[arg-type]
         notes.append("No stored bhavcopy: there is no IV history, so IV rank is unknown (treated as neutral) for every stock.")
-    if hasattr(client, "_stock_codes") and hasattr(ctx, "breeze_codes"):
-        client._stock_codes = ctx.breeze_codes                     # symbol -> Breeze code, kept across scans: a repeat scan skips the lookups
+    if hasattr(client, "_stock_codes"):
+        client._stock_codes = ctx.kotak_codes if source_id == "kotak-live" else ctx.breeze_codes
     budget = int(req.get("max_calls") or lcfg.max_calls)
     n_full = max(1, min(int(req.get("shortlist") or lcfg.shortlist), 120))
     want_quotes = bool(req.get("quote_all", lcfg.quote_all)) and not symbols and bool(data_day)
@@ -418,8 +430,9 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
             return "this scan's time limit was reached"
         if spent() + need > budget:
             return "this scan's call budget was reached"
-        if limiter.remaining_today <= lcfg.reserve_calls + need:
-            return "the day's Breeze allowance was reached (a reserve is kept for single-stock use)"
+        remaining_today = limiter.remaining_today
+        if remaining_today is not None and remaining_today <= lcfg.reserve_calls + need:
+            return f"the day's {provider} allowance was reached (a reserve is kept for single-stock use)"
         return None
 
     # ---- universe: the N most traded F&O stocks (default), or the whole market
@@ -440,7 +453,7 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
         ticks, wsinfo = ws_quotes(client, [r.symbol for r in rows], req, service_mod)
         quotes.update(ticks)
         price_info.update(websocket=len(ticks), websocket_status=wsinfo.get("status"), websocket_detail=wsinfo)
-        if wsinfo.get("status", "").startswith(("discarded", "unavailable", "no ticks")):
+        if wsinfo.get("status", "").startswith(("discarded", "unavailable", "no ticks", "not available")):
             notes.append(f"Live websocket prices were not used ({wsinfo['status']}); prices were fetched one stock at a time instead.")
     if want_quotes:
         if data_day >= asof:
@@ -450,7 +463,17 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
             if scope == "whole_market" and quotes and len(todo) > 40:          # the feed covered most: REST only fills a few gaps
                 notes.append(f"{len(todo) - 40} stock(s) had no websocket tick and were ranked on their stored price; REST priced 40 of the gaps.")
                 todo = todo[:40]
-            if todo and (len(todo) + n_full * 3 + 10 > budget - spent() or limiter.remaining_today < len(todo) + n_full * 3 + lcfg.reserve_calls + 10):
+            unknown_equity_master = (
+                source_id == "kotak-live"
+                and "nse_cm" not in getattr(client, "_loaded_masters", set())
+                and any(row.symbol not in getattr(client, "_stock_codes", {}) for row in todo)
+            )
+            unknown_option_master = source_id == "kotak-live" and "nse_fo" not in getattr(client, "_loaded_masters", set())
+            evaluation_cost = getattr(client, "estimated_stage_b_calls", 3)
+            reserve_estimate = len(todo) + int(unknown_equity_master) + n_full * evaluation_cost + int(unknown_option_master) + 10
+            remaining_today = limiter.remaining_today
+            if todo and (reserve_estimate > budget - spent()
+                         or (remaining_today is not None and remaining_today < reserve_estimate + lcfg.reserve_calls)):
                 stage_a = "skipped: the call budget or the day's allowance cannot cover a price for every stock plus the full evaluations"
                 notes.append(f"Live prices were not fetched for every stock ({stage_a.split(': ', 1)[1]}); the ranking is the stored end-of-day one, "
                              f"and only the shortlisted stocks are live. Raise the call budget or lower the number of stocks to evaluate.")
@@ -463,7 +486,7 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
                         break
                     if _clock() > stage_a_deadline:
                         notes.append(f"Pricing stopped after {i} of {len(todo)} stocks because of the time limit ({int(deadline - t0)} s for the whole scan); the rest "
-                                     f"were ranked on their stored end-of-day price. Breeze may be throttling: the pace slows itself down, which takes longer.")
+                                     f"were ranked on their stored end-of-day price. {provider} may be throttling: calls are paced to its documented limit.")
                         break
                     try:
                         q = client.get_stock_quote(row.symbol)
@@ -478,14 +501,14 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
                         systemic = {k: v for k, v in quote_failed.items() if not per_symbol_problem(v)}
                         if not quotes and len(systemic) >= min(8, len(todo)):          # eight shared failures and not one price: stop spending calls, say why
                             first = next(iter(systemic.items()))
-                            raise MarketDataError(f"Breeze returned no live price for the first {len(systemic)} stocks, so the scan stopped. "
+                            raise MarketDataError(f"{provider} returned no live price for the first {len(systemic)} stocks, so the scan stopped. "
                                                   f"First error ({first[0]}): {first[1]}")
                     job.done = i + 1
-                # second pass: stocks Breeze did not answer for a SHARED reason (empty or non-JSON body, gateway error) get one more try after a pause,
+                # second pass: stocks the broker did not answer for a SHARED reason (empty or non-JSON body, gateway error) get one more try after a pause,
                 # now that the pace has slowed. Per-symbol problems (unknown code, no data) are not retried.
                 again = [r for r in todo if r.symbol in quote_failed and not per_symbol_problem(quote_failed[r.symbol])][:80]
                 if again and not stopped and not job.cancel.is_set() and _clock() <= stage_a_deadline:
-                    job.stage, job.total, job.done = "retrying stocks Breeze did not answer", len(again), 0
+                    job.stage, job.total, job.done = f"retrying stocks {provider} did not answer", len(again), 0
                     _backoff(backoff)
                     for i, row in enumerate(again):
                         job.current, job.calls = row.symbol, spent()
@@ -531,7 +554,9 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
             stopped, unreached = "cancelled", [r.symbol for r in rows[i:]]
             break
         cached = quotes.get(row.symbol)
-        why = room(3 if cached else 4)
+        estimate = getattr(client, "estimated_evaluation_calls", None)
+        need = estimate(bool(cached)) if callable(estimate) else (3 if cached else 4)
+        why = room(need)
         if why:
             stopped, unreached = why, [r.symbol for r in rows[i:]]
             break
@@ -565,7 +590,7 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
     found.sort(key=lambda t: (-t[0].score, t[0].symbol))
     ideas = []
     for rank, (sug, row, spot, alts) in enumerate(found[:int(req.get("top_n") or lcfg.top_n)], 1):
-        d = service_mod.suggestion_payload(sug, ctx, spot, "breeze-live")
+        d = service_mod.suggestion_payload(sug, ctx, spot, source_id)
         g = sug.regime
         d["scan"] = {"rank": rank, "bias": g.get("trend"), "alternatives": alts,
                      "shortlist_score": round(row.score, 1) if getattr(row, "regime", None) else None,
@@ -574,7 +599,7 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
                      "live_chg_pct": round(100 * row.live_chg, 2) if row.live_chg is not None else None,
                      "eod_rank": row.eod_rank, "live_rank": (rows_all.index(row) + 1) if row in rows_all else None}
         ideas.append(d)
-    notes += ["Hybrid scan. Live from Breeze: prices" + (" (every stock)" if quotes else " (evaluated stocks)") + ", daily candles, option chains with bid/ask, "
+    notes += [f"Hybrid scan. Live from {provider}: prices" + (" (every stock)" if quotes else " (evaluated stocks)") + ", daily candles, option chains with bid/ask, "
               "and the ATM IV that is ranked. End-of-day from stored bhavcopy: the universe, daily history, the one-year IV history behind IV rank, "
               "and futures/open-interest build-up (last session).",
               "Futures are not offered here and open interest is the chain snapshot plus last session's build-up."]
@@ -583,7 +608,7 @@ def run_live_scan(ctx, req: dict[str, Any], client: BreezeMarketClient, job: Liv
                      + ("…" if len(unreached) > 12 else "") + ".")
     note = "" if ideas else (f"{nothing} stock(s) were evaluated live and none produced a trade that passed the filters." if nothing else
                              "No stock produced a trade. See the stocks that failed.")
-    return {"mode": "scan", "source": "breeze-live", "asof": asof.isoformat(), "expiry": expiry.isoformat(), "issue": None, "note": note,
+    return {"mode": "scan", "source": source_id, "provider": provider, "asof": asof.isoformat(), "expiry": expiry.isoformat(), "issue": None, "note": note,
             "data_notes": notes, "universe": universe, "eligible": len(rows_all), "shortlisted": len(rows), "fetched": len(rows) - len(failed) - len(unreached),
             "nothing_passed": nothing, "failed": failed, "not_reached": unreached, "stopped": stopped or None, "refresh": refresh,
             "stage_a": stage_a, "priced_live": len(quotes), "quote_failed": quote_failed, "scope": scope, "price_source": price_info,

@@ -65,6 +65,9 @@ class Backend:
     async def test_breeze_connection(self, req: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(service.test_breeze_connection, req)
 
+    async def test_kotak_connection(self, req: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(service.test_kotak_connection, req)
+
     async def chat(self, req: dict[str, Any]) -> dict[str, str]:
         return await asyncio.to_thread(service.run_chat, req)
 
@@ -164,6 +167,10 @@ def build_router(backend: Backend, require_user, require_admin):
     @r.post("/breeze/test", dependencies=[Depends(require_user)])
     async def test_breeze_connection(payload: dict[str, Any]):
         return await call(backend.test_breeze_connection(payload))
+
+    @r.post("/kotak/test", dependencies=[Depends(require_user)])
+    async def test_kotak_connection(payload: dict[str, Any]):
+        return await call(backend.test_kotak_connection(payload))
 
     @r.post("/chat", dependencies=[Depends(require_user)])
     async def chat(payload: dict[str, Any]):

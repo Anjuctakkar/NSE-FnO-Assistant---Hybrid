@@ -25,7 +25,8 @@ class BreezeFatalError(MarketDataError):
 
 # Specific phrases only: a bare "session" or "expired" also appears in ordinary errors ("contract expired") and in our own advice text.
 AUTH_HINTS = ("checksum", "session key", "session token", "invalid session", "session expired", "session has expired", "token expired",
-              "token has expired", "invalid token", "api key", "public key", "authentication", "unauthori", "daily limit")
+              "token has expired", "invalid token", "api key", "public key", "consumer key", "kotak_neo_consumer_key",
+              "invalid key", "forbidden", "authentication", "unauthori", "daily limit")
 
 
 def is_auth_problem(text: str) -> bool:

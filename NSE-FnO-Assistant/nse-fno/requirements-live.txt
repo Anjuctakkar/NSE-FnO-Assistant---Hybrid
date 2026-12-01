@@ -1,1 +1,2 @@
 breeze-connect==1.0.69
+kotakneoapi==3.0.13
