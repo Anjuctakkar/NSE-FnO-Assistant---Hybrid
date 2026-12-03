@@ -493,3 +493,61 @@ def test_the_bump_script_raises_the_version_and_stamps_the_date():
     assert mod.bump(f, "minor", "2026-12-02") == ("0.4.0", "2026-12-02")
     assert mod.bump(f, "major", "2026-12-03") == ("1.0.0", "2026-12-03")
     assert mod.bump(f, "date", "2026-12-04") == ("1.0.0", "2026-12-04") and f.read_text().count("APP_VERSION_DATE") == 1
+
+
+# ---------------------------------------------------------------- Refresh outcomes for trades suggested from LIVE (Hybrid) data
+_ENTRY_KEYS = ["id", "symbol", "asof", "structure", "exit_plan", "score", "reasons", "risk", "greeks", "pop", "win", "regime", "dte", "warnings", "source", "kind", "spot"]
+
+
+def _logged_entry(ctx, source, entry_id="e1"):
+    for d in ctx.store.dates()[30:-25:3]:
+        r = service.run_suggest(ctx, {"symbol": "TEST", "source": "bhavcopy", "asof": d.isoformat(), "min_score": 0, "allow_futures": False})
+        if r["suggestions"]:
+            s = r["suggestions"][0]
+            return {**{k: s.get(k) for k in _ENTRY_KEYS}, "id": entry_id, "source": source, "taken": False, "logged_at": "2026-11-20T10:00:00"}
+    raise AssertionError("no suggestion found in the seeded data")
+
+
+def test_a_trade_logged_in_hybrid_mode_can_be_checked_on_the_stored_end_of_day_data():
+    """Regression: 'Could not be checked: ServiceError: Breeze-live strategies require a current request; historical and scan paths cannot use this source.'
+    Every trade logged from the Hybrid source carries source=breeze-live, and the replay refused that source."""
+    ctx, _ = seeded_ctx()
+    live, eod = _logged_entry(ctx, "breeze-live", "live"), _logged_entry(ctx, "bhavcopy", "eod")
+    out = service.run_evaluate(ctx, {"entries": [live, eod]})
+    a, b = (next(r for r in out["rows"] if r["id"] == i) for i in ("live", "eod"))
+    assert a["status"] != "no_data" and "error" not in a, a.get("error")
+    for key in ("status", "net_pnl", "gross_pnl", "exit_date", "days_held", "exit_prices"):
+        assert a[key] == b[key], key                                                   # the same data, so the same outcome as the end-of-day entry
+    assert a["followed_on"] == "stored end-of-day bhavcopy" and a["path"] and out["no_data"] == 0
+
+
+def test_a_live_trade_with_no_later_stored_day_is_waiting_for_data_not_an_error():
+    ctx, _ = seeded_ctx()
+    last = ctx.store.dates()[-1]
+    fresh = dict(_logged_entry(ctx, "breeze-live", "today"), asof=last.isoformat())            # suggested on the last day the store knows
+    older = _logged_entry(ctx, "breeze-live", "old")
+    out = service.run_evaluate(ctx, {"entries": [fresh, older]})
+    f = next(r for r in out["rows"] if r["id"] == "today")
+    assert f["status"] == "open" and f["awaiting_data"] is True and len(f["path"]) == 1 and "error" not in f
+    assert out["data_through"] == last.isoformat() and out["awaiting_data"] == 1
+    assert not next(r for r in out["rows"] if r["id"] == "old").get("awaiting_data")        # a trade with later days to replay is not waiting
+
+
+def test_a_live_trade_with_nothing_stored_says_what_to_do_in_plain_words():
+    empty = service.Context(tempfile.mkdtemp())
+    seeded, _ = seeded_ctx()
+    out = service.run_evaluate(empty, {"entries": [_logged_entry(seeded, "breeze-live")]})
+    row = out["rows"][0]
+    assert row["status"] == "no_data" and out["data_through"] is None
+    assert "No bhavcopy is stored yet" in row["error"] and not row["error"].startswith("ServiceError")      # a sentence for the user, not an exception name
+
+
+def test_other_failures_keep_their_exception_type():
+    from fno.evaluate import evaluate_entries
+    ctx, _ = seeded_ctx()
+    entry = _logged_entry(ctx, "bhavcopy")
+
+    def boom(e):
+        raise KeyError("missing")
+    row = evaluate_entries([entry], boom)["rows"][0]
+    assert row["status"] == "no_data" and row["error"].startswith("KeyError")

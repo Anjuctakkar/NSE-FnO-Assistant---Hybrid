@@ -3,6 +3,27 @@
 The version and its date are shown in the app header and returned by `/api/fno/status`. They live in `fno/version.py`; change both on every
 change with `python tools/bump_version.py patch|minor|major`.
 
+## 0.5.2 · 3 Dec 2026
+- FIXED: **Refresh outcomes: "Could not be checked: ServiceError: Breeze-live strategies require a current request; historical and scan paths cannot use this source."**
+  Every trade added to the log from the Hybrid source is stored with source `breeze-live`, and the outcome replay refused that source (live data cannot be replayed), so none of
+  them could ever be checked. A trade suggested from live data is now followed on the stored end-of-day bhavcopy, the only history the app keeps: each end-of-day file after the
+  suggestion day marks the position, and the same exit rules (invalidation, stop, target, time) apply.
+- A trade with no later stored day is no longer a failure: it shows **Waiting for end-of-day data** (detail note, status tooltip, and a count in the message after Refresh
+  outcomes, with the date the stored bhavcopy ends). Sync bhavcopy after the close, then refresh again. The API returns `awaiting_data` per row and `data_through`.
+- Error text for a trade that truly cannot be checked is now a sentence ("No bhavcopy is stored yet. Use Sync ...") instead of starting with the exception name.
+- Tests: the replay of a Hybrid-logged trade matches the same trade logged from the end-of-day source; waiting trades; plain-language errors; the log DOM test covers a waiting trade
+  and the refresh message.
+
+## 0.5.1 · 1 Dec 2026
+- **Ideas now say which data they were built on.** With the *NSE F&O bhavcopy (EOD)* source the ideas use the end-of-day file, and a live quote fetched with *Refresh live quote* is
+  display-only: it never reached the ideas, and nothing on screen said so (the note "No cash-market history was supplied... close-to-close" is the end-of-day path's note).
+  Ideas and scans on end-of-day data now carry a banner: the date of the data and how many days old it is, the live price you fetched (if any) and how far it has moved from the
+  price the ideas used, and a **Use live data** button that switches to the Hybrid source and re-runs the same stock or the same scan.
+- The live-quote line no longer says "Strategy uses Breeze 5-minute data" (not true since the hybrid source): it states whether the ideas use the quote.
+- The regime strip no longer says "5-minute bars" for every live source: hybrid ideas are computed on daily candles ("SMA20/50 days", IV rank as live IV against the stored history);
+  only the live-only fallback (nothing stored for the stock) still says 5-minute. The response now carries `bar_interval` (`daily` or `5-minute`).
+- New DOM test (`tests/ui_ideas_dom.js`) walks this story in the real `fno.js`: banner, live-quote comparison, one-click switch, truthful labels, scan banner.
+
 ## 0.5.0 · 30 Nov 2026
 - **My log: click any row to see the whole trade.** Rows expand in place (no page reload, your scroll position stays), by mouse or Enter/Space, and open rows stay open
   after *Refresh outcomes*. *Expand all* / *Collapse all* are in the toolbar. An expanded trade shows:

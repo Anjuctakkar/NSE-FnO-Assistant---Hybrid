@@ -159,7 +159,6 @@ def make_handler(ctx: service.Context, heavy: threading.Semaphore):
                       "/api/fno/live/quote": service.live_quote, "/api/fno/calibrate": service.run_calibrate,
                       "/api/fno/live-scan/start": service.live_scan_start, "/api/fno/live-scan/cancel": service.live_scan_cancel,
                       "/api/fno/breeze/test": service.test_breeze_connection,
-                      "/api/fno/kotak/test": service.test_kotak_connection,
                       "/api/fno/chat": service.run_chat}
             fn = routes.get(u.path)
             if fn is None:
@@ -167,7 +166,7 @@ def make_handler(ctx: service.Context, heavy: threading.Semaphore):
             if fn in (service.run_suggest, service.run_backtest_req, service.run_evaluate, service.run_scan, service.index_step, service.run_calibrate):
                 with heavy:                                   # a few at a time: these are CPU-bound
                     return self._run(fn, ctx, req)
-            if fn in (service.test_breeze_connection, service.test_kotak_connection, service.run_chat):
+            if fn in (service.test_breeze_connection, service.run_chat):
                 return self._run(fn, req)
             return self._run(fn, ctx, req)
 

@@ -88,6 +88,9 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
     assert.ok(text.includes(e.symbol) && text.includes(e.structure.name), "detail names the trade");
     if (o.status === "no_data") {
       assert.ok(/Could not be checked/.test(text), "a trade with no data says so");
+    } else if (o.awaiting_data) {
+      assert.ok(/Waiting for end-of-day data/.test(text) && /followed on the stored end-of-day bhavcopy/.test(text) && /from live data/.test(text), "a trade with no later stored day says it is waiting, and why");
+      assert.ok(!/Could not be checked/.test(text), "waiting is not an error");
     } else if (o.status === "open") {
       assert.ok(/Still open/.test(text) && /exit \(not yet\)/i.test(text) === false || /Still open/.test(text), "an open trade says it is still open");
       assert.ok(/Exit \(not yet\)/.test(text), "no exit prices yet");
@@ -102,6 +105,12 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
     seen.add(o.status === "no_data" ? "no_data" : o.status === "open" ? "open" : "closed");
   }
   for (const k of ["closed", "open", "no_data"]) assert.ok(seen.has(k), "the fixture covers a " + k + " trade");
+  assert.ok(fixture.evaluation.rows.some(r => r.awaiting_data), "the fixture has a trade that is waiting for data");
+  const msg = doc.getElementById("fnoLogMsg").textContent;
+  assert.ok(/waiting for end-of-day data/.test(msg) && /sync bhavcopy after the close/i.test(msg), "the message after Refresh outcomes counts the waiting trades: " + msg);
+  assert.ok(/could not be checked: /.test(msg), "and still reports the ones that truly failed: " + msg);
+  const waitRow = rowEls().find(r => r.dataset.row === "waiting");
+  assert.ok(/Waiting for end-of-day data/.test(waitRow.querySelector(".badge").getAttribute("title") || ""), "the status badge explains it on hover");
 
   // ---- an entry saved by an older version (no win block, greeks, reasons or regime) still opens
   const legacyRow = rowEls().find(r => r.dataset.row === "legacy");

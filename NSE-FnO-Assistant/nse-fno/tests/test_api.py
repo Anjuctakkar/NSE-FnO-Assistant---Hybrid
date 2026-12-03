@@ -113,21 +113,6 @@ def test_authenticated_api_exposes_breeze_connection_test():
     test_connection.assert_called_once_with(credentials)
 
 
-def test_authenticated_api_exposes_kotak_connection_test():
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from unittest.mock import patch
-
-    app = FastAPI()
-    backend = Backend(service.Context(tempfile.mkdtemp()))
-    app.include_router(build_router(backend, lambda: None, lambda: None))
-    credentials = {"consumer_key": "temporary"}
-    with patch.object(service, "test_kotak_connection", return_value={"ok": True, "message": "Connected."}) as test_connection:
-        response = TestClient(app).post("/api/fno/kotak/test", json=credentials)
-    assert response.status_code == 200 and response.json()["ok"] is True
-    test_connection.assert_called_once_with(credentials)
-
-
 def test_authenticated_api_exposes_model_chat():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

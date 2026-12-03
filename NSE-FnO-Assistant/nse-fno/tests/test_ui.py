@@ -26,7 +26,7 @@ def test_ui_script_has_valid_syntax_and_no_cdn_dependencies():
     assert 'id="fnoBreezeApiKey"' in js and 'id="fnoBreezeApiSecret"' in js and 'id="fnoBreezeSessionToken"' in js
     assert 'id="fnoBreezeTest"' in js and 'post("/breeze/test"' in js
     assert 'id="fnoLiveRefresh"' in js and 'post("/live/quote"' in js
-    assert "Live broker quotes are fetched on demand" in js
+    assert "ICICI Breeze quote is fetched on demand" in js
     assert 'id="fnoAppVersion"' in js and 'textContent = appVersion ? `App version ${appVersion}`' in js
     assert "loaded NSE option data" in js and "no loaded NSE contracts" in js
     assert 'class="fno-toolbar"' in js
@@ -36,8 +36,7 @@ def test_ui_script_has_valid_syntax_and_no_cdn_dependencies():
     assert 'id="fnoChatProvider"' in js and 'id="fnoChatApiKey"' in js
     assert "function answerAppChat" in js and 'post("/chat"' in js
     assert 'localStorage.setItem("fnoChatApiKey"' not in js
-    assert 'value="breeze-live"' in js and 'value="kotak-live"' in js
-    assert 'id="fnoKotakConsumerKey"' in js and 'post("/kotak/test"' in js
+    assert 'value="breeze-live"' in js and "Breeze-live evaluates one stock" in js
     assert "strategy inputs remain bhavcopy-based." not in js
     node = shutil.which("node")
     if node:
@@ -51,13 +50,6 @@ def test_ui_has_the_live_market_scan_and_win_probability_controls():
     assert "async function runLiveScan" in js and "function liveStrip" in js and "function winBlock" in js
     assert "win probability" in js and '"win", "regime"' in js           # shown on the card and kept in the user's log
     assert "Breeze-live supports one stock at a time" not in js
-
-
-def test_app_only_chat_uses_the_kotak_connection_test_result():
-    js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
-    assert js.count("kotakConnection: S.kotakConnection") >= 2
-    assert 'const connection = /\\b(kotak|neo)\\b/.test(q) ? c.kotakConnection : c.connection' in js
-    assert "\n  async function testKotakConnection()" in js
 
 
 def test_ui_has_the_hybrid_controls_refresh_and_auto_refresh():
@@ -94,8 +86,7 @@ def test_ui_explains_failures_by_reason_and_no_longer_claims_five_calls_per_stoc
 def test_ui_offers_the_scan_scope_and_websocket_choices_and_shows_where_prices_came_from():
     js = (Path(__file__).resolve().parent.parent / "fno" / "static" / "fno.js").read_text(encoding="utf-8")
     assert 'id="fnoLiveScope"' in js and 'value="top_traded" selected' in js and 'value="whole_market"' in js and 'id="fnoLiveWs"' in js
-    assert 'scope: val("#fnoLiveScope")' in js and 'use_ws: S.source === "breeze-live" && $("#fnoLiveWs").checked' in js
-    assert 'parentElement.hidden = S.source !== "breeze-live"' in js and "r.price_source" in js and "by websocket" in js
+    assert 'scope: val("#fnoLiveScope")' in js and "use_ws: $(\"#fnoLiveWs\").checked" in js and "r.price_source" in js and "by websocket" in js
 
 
 def test_ui_has_the_export_card_with_a_pre_check_and_a_restore_message():
@@ -147,8 +138,9 @@ def test_the_log_tab_expands_each_row_into_the_full_trade_in_a_real_dom():
     hostile = dict(entries[0], id="hostile", reasons=["<img src=x onerror=alert(1)>"] + list(entries[0]["reasons"]), asof=(dt.date.fromisoformat(entries[0]["asof"]) - dt.timedelta(days=1)).isoformat())
     legacy = {k: v for k, v in dict(entries[1], id="legacy").items() if k not in ("win", "greeks", "reasons", "warnings", "regime", "source", "kind", "spot")}   # saved by an older version
     legacy["risk"] = {k: v for k, v in legacy["risk"].items() if k != "score_parts"}
+    waiting = dict(base, id="waiting", source="breeze-live", asof=dates[-1].isoformat())                  # suggested from live data on the last day the store knows
     ghost = dict(entries[-1], id="ghost", symbol="GHOST")
-    entries = [hostile] + entries + [legacy, still_open, ghost]
+    entries = [hostile] + entries + [legacy, still_open, waiting, ghost]
     evaluation = service.run_evaluate(ctx, {"entries": entries})
     kinds = {r["status"] for r in evaluation["rows"]}
     assert "no_data" in kinds and "open" in kinds and kinds - {"no_data", "open"}, kinds                 # the fixture must hold closed, open and unreadable trades
@@ -165,3 +157,49 @@ def test_ui_source_has_the_expandable_log_rows():
     for needle in ("function logDetail", "function summaryDetail", "function logLegs", "function logPath", 'aria-expanded', 'tr.logdetail', "Expand all", "Collapse all",
                    "Legs and fills", "Plan against result", "Model win probability", "What drove the P&amp;L", "Click a row to open the full trade"):
         assert needle in js, needle
+
+
+def test_end_of_day_ideas_say_so_and_offer_live_data_in_a_real_dom():
+    """Runs the real fno.js in jsdom: the freshness banner, the live-quote comparison, the one-click switch to hybrid, and truthful bar labels."""
+    import copy
+    import json
+    import os
+    import tempfile
+    node = shutil.which("node")
+    jsd = _jsdom_node_path()
+    if not node or not jsd:
+        print("   (node or jsdom not available: the ideas DOM test was skipped; `npm install jsdom` to enable it)")
+        return
+    try:
+        from .test_service import seeded_ctx
+    except ImportError:
+        from test_service import seeded_ctx
+    from fno import service
+    ctx, _ = seeded_ctx()
+    eod = service.run_suggest(ctx, {"symbol": "TEST", "source": "bhavcopy", "asof": "2024-07-10", "min_score": 0, "allow_futures": False})
+    assert eod["suggestions"] and eod["bar_interval"] == "daily" and eod["source"] == "bhavcopy"
+    hybrid = copy.deepcopy(eod)
+    hybrid.update(source="breeze-live", bar_interval="daily")
+    live5 = copy.deepcopy(eod)
+    live5.update(source="breeze-live", bar_interval="5-minute")
+    spot = eod["regime"]["spot"]
+    scan = {"mode": "scan", "source": "bhavcopy", "asof": eod["asof"], "expiry": eod["expiry"], "ideas": [dict(s, scan={"rank": 1}) for s in eod["suggestions"][:1]], "data_notes": [],
+            "issue": None, "note": "", "market": {}, "universe": 6, "eligible": 6, "skipped": {}, "top_shortlist": [], "config": {}}
+    fixture = {"eod": eod, "hybrid": hybrid, "live5": live5, "scanResult": scan, "status": service.status(ctx),
+               "quote": {"symbol": "TEST", "ltp": round(spot * 1.014, 2), "open": spot, "high": spot * 1.02, "low": spot * 0.99, "change": 5.0, "change_pct": 1.4, "timestamp": "now",
+                         "provider": "ICICI Breeze"}}
+    fixture["live5"]["note"] = ""
+    path = os.path.join(tempfile.mkdtemp(), "ideas.json")
+    Path(path).write_text(json.dumps(fixture), encoding="utf-8")
+    r = subprocess.run([node, str(Path(__file__).parent / "ui_ideas_dom.js"), path], capture_output=True, text=True, timeout=120, env=dict(os.environ, NODE_PATH=jsd))
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_run_suggest_reports_the_kind_of_bars_the_technicals_use():
+    try:
+        from .test_service import seeded_ctx
+    except ImportError:
+        from test_service import seeded_ctx
+    from fno import service
+    ctx, _ = seeded_ctx()
+    assert service.run_suggest(ctx, {"symbol": "TEST", "source": "bhavcopy", "asof": "2024-07-10", "min_score": 0})["bar_interval"] == "daily"

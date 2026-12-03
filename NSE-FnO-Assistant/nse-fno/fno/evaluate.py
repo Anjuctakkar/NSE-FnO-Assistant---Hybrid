@@ -86,7 +86,9 @@ def evaluate_entries(entries: list[dict[str, Any]], provider_for, cm: CostModel 
             sim = simulate_position(sug, prov, dates, cm, mkt)
         except Exception as exc:                                 # noqa: BLE001 - one bad entry must not hide the rest
             rows.append({"id": e.get("id"), "symbol": sug.symbol, "strategy": sug.structure.name, "entry_date": sug.asof.isoformat(),
-                         "exit_reason": "no_data", "status": "no_data", "error": f"{type(exc).__name__}: {exc}",
+                         "exit_reason": "no_data", "status": "no_data",
+                         # the app's own messages are already sentences for the user; only an unexpected exception needs its type
+                         "error": str(exc) if type(exc).__name__ in ("ServiceError", "UpstreamServiceError") else f"{type(exc).__name__}: {exc}",
                          "taken": bool(e.get("taken")), "net_pnl": 0.0})
             continue
         row = trade_record(sug, sim)

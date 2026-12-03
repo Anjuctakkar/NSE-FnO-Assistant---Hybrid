@@ -96,20 +96,6 @@ def test_breeze_connection_test_endpoint_forwards_credentials():
         srv.shutdown()
 
 
-def test_kotak_connection_test_endpoint_forwards_consumer_key():
-    from unittest.mock import patch
-
-    srv, base, _ = start()
-    credentials = {"consumer_key": "temporary"}
-    try:
-        with patch.object(service, "test_kotak_connection", return_value={"ok": True, "message": "Connected."}) as test_connection:
-            code, _, body = call(base + "/api/fno/kotak/test", credentials)
-        assert code == 200 and json.loads(body)["ok"] is True
-        test_connection.assert_called_once_with(credentials)
-    finally:
-        srv.shutdown()
-
-
 def test_model_chat_endpoint_forwards_request():
     from unittest.mock import patch
 
